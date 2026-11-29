@@ -780,6 +780,18 @@ PY_SOCKET
   out=$(AGENT_BUS_NO_PUSH=0 seat o3 claude wx post --to "$H1" --state handoff -m '# for the restarted seat' 2>&1)
   assert_has "a post to a gone seat goes to its live heir" "is gone; sending to $H2" "$out"
   assert_has "the heir owns it" "for the restarted seat" "$(seat h2 opencode wheir read --peek)"
+  # A display name is a seat: posts by name reach it, unknown names are refused.
+  CNAME=$(c avatar | tail -1 | sed 's/^ *//; s/ ·.*//')
+  out=$(seat o3 claude wx post --to "$CNAME" --state question -m '# by display name' 2>&1)
+  assert_has "a post to a display name resolves to its seat" "\"$CNAME\" is $C" "$out"
+  assert_eq "and is stored to that seat, not the name" "$C" "$(jq -Rr 'fromjson? // empty | select(.kind == "msg" and .subject == "by display name") | .to' "$BUS_HOME/ledger.jsonl")"
+  assert_has "the seat gets it" "by display name" "$(c read --peek)"
+  out=$(seat o3 claude wx post --to "$(tr '[:upper:]' '[:lower:]' <<<"$CNAME")" -m '# lower case' 2>&1)
+  assert_has "names match in any case" "is $C" "$out"
+  out=$(seat o3 claude wx post --to "Nobody Here" -m '# lost' 2>&1 || true)
+  assert_has "an unknown name is refused, not stored" "no seat is named \"Nobody Here\"" "$out"
+  assert_eq "nothing was stored for it" "" "$(jq -Rr 'fromjson? // empty | select(.kind == "msg" and .subject == "lost") | .id' "$BUS_HOME/ledger.jsonl")"
+  assert_has "avatar looks a name up" "$CNAME · $C" "$(a avatar "$CNAME")"
   # Never the sender, never a guess: the lead's replies went to itself.
   seat r1 claude wself who >/dev/null; R1=$(addr seat r1 claude wself)
   f="$BUS_HOME/seats/$(printf '%s' "$R1" | tr '/' '_').json"; jq '.epoch = 0' "$f" >"$f.t" && mv "$f.t" "$f"

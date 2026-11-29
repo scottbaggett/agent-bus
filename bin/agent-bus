@@ -1556,8 +1556,44 @@ cmd_activity() {
 }
 
 # `agent-bus avatar [seat]`: a seat's bot (yours by default).
+# Seats whose display name ("Crisp Moose") is $1, any case, as "rank<TAB>addr"
+# lines: 0 live here, 1 known here but not live, 2 live on a linked Mac (its
+# last snapshot).
+seats_named() {
+  local want now f a rank; want=$(printf '%s' "$1" | tr '[:upper:]' '[:lower:]'); now=$(now_epoch)
+  { seat_rows | jq -r --argjson cut "$(( now - SEAT_TTL ))" --argjson codex_cut "$(codex_idle_cut)" \
+      "$JQ_SEAT_LIVE"'"\(if buslive($cut; $codex_cut) then 0 else 1 end)\t\(.addr)"'
+    for f in "$BUS"/state/peer.*.seats.json; do [ -f "$f" ] && jq -r '.[]? | "2\t\(.addr)"' "$f" 2>/dev/null; done
+  } | while IFS=$'\t' read -r rank a; do
+        [ -n "$a" ] && [ "$(seat_name "$a" | tr '[:upper:]' '[:lower:]')" = "$want" ] && printf '%s\t%s\n' "$rank" "$a"
+      done | sort -u
+  return 0
+}
+# A display name to its seat address: the one live seat by that name here,
+# else the one on a linked Mac, else the one known here. Fails, saying why,
+# when there is none or more than one.
+resolve_name() { # name
+  local rows r
+  rows=$(seats_named "$1")
+  for r in 0 2 1; do
+    local hits; hits=$(awk -F'\t' -v r="$r" '$1 == r {print $2}' <<<"$rows" | sort -u)
+    case "$(grep -c . <<<"$hits")" in
+      0) continue ;;
+      1) printf '%s' "$hits"; return 0 ;;
+      *) printf 'more than one seat is named "%s": %s. Use the seat address.' "$1" "$(tr '\n' ' ' <<<"$hits" | sed 's/ $//')"; return 1 ;;
+    esac
+  done
+  # Not found: a linked Mac's seat list may predate the seat. Refresh once.
+  if [ -z "${_NAMES_REFRESHED:-}" ] && [ -n "$(peer_list)" ] && [ "${AGENT_BUS_NO_PEERS:-0}" != 1 ]; then
+    local h; for h in $(peer_list); do peer_fetch_seats "$h" >/dev/null 2>&1 || true; done
+    _NAMES_REFRESHED=1 resolve_name "$1"; return
+  fi
+  printf 'no seat is named "%s" (agent-bus who lists seats and their names).' "$1"; return 1
+}
+
 cmd_avatar() {
   local addr="${1:-$ADDR}" tool
+  case "$addr" in */*) ;; *) addr=$(resolve_name "$addr") || die "avatar: $addr" ;; esac
   tool=${addr%%/*}
   avatar_art "$addr" "$tool" "$(use_color && echo 1 || echo 0)" | while IFS= read -r line; do printf '  %s\n' "$line"; done
   printf '  %s · %s\n' "$(seat_name "$addr")" "$addr"
@@ -1705,6 +1741,13 @@ cmd_post() {
   done
 
   in_list "$state" "$STATES" || die "post: --state must be one of: $STATES"
+  # A display name ("Crisp Moose") is a seat: resolve it, or refuse. It used
+  # to be stored as the address, and such a packet reached nobody.
+  case "$to" in
+    */*|@*|'') ;;
+    *) local named; named=$(resolve_name "$to") || die "post: $named"
+       printf 'note: "%s" is %s\n' "$to" "$named" >&2; to="$named" ;;
+  esac
   [ -n "$to" ] || die "post: --to is required — a seat from 'agent-bus who', @pm, a lane, or @here|@repo|@all to broadcast"
   case "$to" in
     @here|@repo|@all|@lead) ;;

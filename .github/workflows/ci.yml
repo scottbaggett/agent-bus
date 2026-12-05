@@ -1,0 +1,42 @@
+# Runs every test suite on each push to main and each pull request.
+# macOS matters most: its /bin/bash is 3.2 and it has no flock(1).
+name: ci
+on:
+  push:
+    branches: [main]
+  pull_request:
+permissions:
+  contents: read
+jobs:
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-latest, ubuntu-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: tui/go.mod
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - name: tools
+        run: |
+          command -v jq || { sudo apt-get update && sudo apt-get install -y jq; }
+          git config --global user.name ci
+          git config --global user.email ci@example.invalid
+          git config --global init.defaultBranch main
+      - run: ./test/agent-bus.test.sh
+      - run: ./test/decisions.test.sh
+      - run: ./test/proof.test.sh
+      - run: ./test/watch.test.sh
+      - run: ./test/retire.test.sh
+      - run: ./test/peers.test.sh
+      - run: ./test/install.test.sh
+      - run: python3 test/codex-queue.test.py
+      - name: tui
+        working-directory: tui
+        run: go test -race ./...

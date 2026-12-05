@@ -279,7 +279,7 @@ agent_pid() {
   case "$TOOL" in claude|opencode|codex|antigravity) ;; *) return 0 ;; esac
   local pn; pn=$(tool_proc "$TOOL")
   if [ "$TOOL" = claude ]; then
-    p=${CLAUDE_CODE_MESSAGING_SOCKET##*/}; p=${p%.sock}
+    p=${CLAUDE_CODE_MESSAGING_SOCKET:-}; p=${p##*/}; p=${p%.sock}
     case "$p" in ''|*[!0-9]*) ;; *) kill -0 "$p" 2>/dev/null && { echo "$p"; return 0; } ;; esac
   fi
   p=$PPID
@@ -2315,7 +2315,7 @@ peer_refresh_seats() { # [max-age]
   [ "${AGENT_BUS_NO_PEERS:-0}" != 1 ] || return 0
   local h f m now; now=$(now_epoch)
   for h in $(peer_list); do
-    f=$(peer_seats_file "$h"); m=$(stat -f %m "$f" 2>/dev/null || stat -c %Y "$f" 2>/dev/null || echo 0)
+    f=$(peer_seats_file "$h"); m=$(stat -c %Y "$f" 2>/dev/null || stat -f %m "$f" 2>/dev/null || echo 0)
     (( now - m >= ${1:-120} )) && { peer_fetch_seats "$h" >/dev/null 2>&1 || true; }
   done
   return 0
@@ -2336,7 +2336,7 @@ peer_who() { # the other Macs' agents, from the last sync
   local h f
   for h in $(peer_list); do
     f=$(peer_seats_file "$h"); [ -f "$f" ] || continue
-    printf '\non %s (as of %s):\n' "${h%.local}" "$(ago "$(stat -f %m "$f" 2>/dev/null || stat -c %Y "$f")")"
+    printf '\non %s (as of %s):\n' "${h%.local}" "$(ago "$(stat -c %Y "$f" 2>/dev/null || stat -f %m "$f")")"
     jq -r '.[] | [.addr, (.repo // "-"), (.branch // "-"), (.epoch // 0 | tostring)] | join("\u001f")' "$f" \
       | while IFS=$'\037' read -r a r b e; do
           printf '  %-40s %-14s %-40s %s ago\n' "$a" "$r" "$b" "$(age "$e")"
@@ -3445,6 +3445,11 @@ watch_repo() {
 GLAB_BIN="${AGENT_BUS_GLAB:-glab}"
 GH_BIN="${AGENT_BUS_GH:-gh}"
 DOCKER_BIN="${AGENT_BUS_DOCKER:-docker}"
+# timeout(1) is GNU coreutils; macOS has none. perl's alarm survives exec.
+with_timeout() { # seconds cmd...
+  local s="$1"; shift
+  if command -v timeout >/dev/null 2>&1; then timeout "$s" "$@"; else perl -e 'alarm shift; exec @ARGV or exit 127' "$s" "$@"; fi
+}
 
 # merged | closed | open | unknown for the branch's MR (GitLab) or PR (GitHub);
 # a branch already in the trunk counts as merged. Cached 10 minutes.
@@ -3458,10 +3463,10 @@ branch_review_state() { # cwd branch
     # Every review for the branch, any state (`mr view <branch>` finds only
     # open ones). An open one wins: the work isn't finished.
     case "$url" in
-      *github.com*) st=$( cd "$cwd" && timeout 15 "$GH_BIN" pr list --head "$b" --state all --json state 2>/dev/null \
+      *github.com*) st=$( cd "$cwd" && with_timeout 15 "$GH_BIN" pr list --head "$b" --state all --json state 2>/dev/null \
                           | jq -r 'map(.state | ascii_downcase) | if index("open") then "open" elif index("merged") then "merged"
                                    elif index("closed") then "closed" else empty end' 2>/dev/null || true) ;;
-      *) st=$( cd "$cwd" && timeout 15 "$GLAB_BIN" mr list --source-branch "$b" --all --output json 2>/dev/null \
+      *) st=$( cd "$cwd" && with_timeout 15 "$GLAB_BIN" mr list --source-branch "$b" --all --output json 2>/dev/null \
                  | jq -r 'map(.state) | if index("opened") then "open" elif index("merged") then "merged"
                           elif index("closed") then "closed" else empty end' 2>/dev/null || true) ;;
     esac
@@ -4440,7 +4445,7 @@ peer_snapshot_json() {
   for h in $(peer_list); do
     f=$(peer_seats_file "$h")
     out=$(jq -c --arg h "$h" --argjson seats "$( [ -f "$f" ] && cat "$f" || printf '[]')" \
-      --argjson synced "$( [ -f "$f" ] && { stat -f %m "$f" 2>/dev/null || stat -c %Y "$f"; } || printf 0)" \
+      --argjson synced "$( [ -f "$f" ] && { stat -c %Y "$f" 2>/dev/null || stat -f %m "$f"; } || printf 0)" \
       --argjson health "$(cat "$(peer_health_file "$h")" 2>/dev/null || printf '{}')" \
       '. + [{host: $h, name: ($h | sub("\\.local$"; "")), synced: $synced, seats: $seats,
              checked: ($health.at // 0), ok: ($health.ok != false), error: ($health.error // "")}]' <<<"$out")

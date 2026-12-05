@@ -124,8 +124,8 @@ nw=$(pm post --to "$B1" --state handoff -m "# new work for a retired seat" | ido
 jq -c --arg id "$nw" 'if .id == $id then .epoch -= 700 else . end' "$L" >"$L.t" && mv "$L.t" "$L"
 out=$(R "${SON[@]}" "$BIN" watch --here)
 assert_has "work for a retired seat is not delivered to it" "wake $B1 for $nw: retired" "$out"
-assert_has "its sender hears how to resume it" "resume it to hand it this work: cd $T/w1 && opencode -s b1" \
-  "$(cat "$AGENT_BUS_HOME/msg/$(jq -r --arg id "$nw" 'select(.kind == "msg" and .re == $id) | .id' "$L" | head -1).md" | tr 'R' 'r')"
+assert_has "its sender hears how to resume it" "esume it to hand it this work: cd $T/w1 && opencode -s b1" \
+  "$(cat "$AGENT_BUS_HOME/msg/$(jq -r --arg id "$nw" 'select(.kind == "msg" and .re == $id) | .id' "$L" | head -1).md")"
 f="$AGENT_BUS_HOME/seats/$(printf '%s' "$B1" | tr '/' '_').json"
 jq -c '.activity = "working"' "$f" >"$f.t" && mv "$f.t" "$f"
 nw2=$(pm post --to "$B1" --state question -m "# after a resume" | idof)

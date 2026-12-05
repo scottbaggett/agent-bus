@@ -40,7 +40,6 @@ const (
 
 type bodyEntry struct {
 	text, err string
-	done      bool
 }
 
 type model struct {
@@ -59,6 +58,7 @@ type model struct {
 
 	// The side panel: what the selected agent needs from you.
 	panel       tile
+	panelSel    int
 	panelNeedID string
 	bodies      map[string]bodyEntry
 
@@ -277,7 +277,7 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		var cmd tea.Cmd
 		if !m.loading {
 			if m.snap == nil {
-				if m.err != nil && time.Since(m.lastLoad) >= 5*time.Second {
+				if time.Since(m.lastLoad) >= 5*time.Second {
 					m.loading = true
 					cmd = loadCmd()
 				}
@@ -355,7 +355,11 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if !ok {
 			body = msg.out
 		}
-		m.bodies[msg.id] = bodyEntry{text: strings.TrimSpace(body), done: true}
+		body = strings.TrimSpace(body)
+		if body == "" {
+			body = "(no body)"
+		}
+		m.bodies[msg.id] = bodyEntry{text: body}
 		return m, nil
 
 	case tea.KeyMsg:
@@ -390,46 +394,39 @@ func (m *model) clamp() {
 func (m model) panelNeeds() []need { return m.needs()[m.panel.seat.Addr] }
 
 func (m *model) reconcilePanelNeed() {
-	if !m.panelOpen() {
+	if !m.panelOpen() || m.mode == modeConfirm || m.mode == modeReply {
 		return
 	}
 	ns := m.panelNeeds()
-	if m.panelNeedID != "" {
-		for _, n := range ns {
-			if n.ID == m.panelNeedID {
-				return
-			}
-		}
-		if m.mode == modeConfirm || m.mode == modeReply {
-			gone := m.panelNeedID
-			if m.mode == modeReply {
-				m.input.Blur()
-			}
-			m.mode = modePanel
-			m.setStatus("canceled: " + short(gone) + " is no longer open")
-		}
-	}
 	if len(ns) == 0 {
-		m.panelNeedID = ""
+		m.panelSel, m.panelNeedID = 0, ""
 		return
 	}
-	m.panelNeedID = ns[0].ID
+	for i, n := range ns {
+		if n.ID == m.panelNeedID {
+			m.panelSel = i
+			return
+		}
+	}
+	m.panelSel = min(max(0, m.panelSel), len(ns)-1)
+	m.panelNeedID = ns[m.panelSel].ID
 }
 
 func (m *model) movePanelNeed(delta int) {
 	ns := m.panelNeeds()
 	if len(ns) == 0 {
-		m.panelNeedID = ""
+		m.panelSel, m.panelNeedID = 0, ""
 		return
 	}
-	idx := 0
+	idx := m.panelSel
 	for i, n := range ns {
 		if n.ID == m.panelNeedID {
 			idx = i
 			break
 		}
 	}
-	m.panelNeedID = ns[max(0, min(len(ns)-1, idx+delta))].ID
+	m.panelSel = max(0, min(len(ns)-1, idx+delta))
+	m.panelNeedID = ns[m.panelSel].ID
 }
 
 func (m model) selectedNeed() (need, bool) {
@@ -445,16 +442,13 @@ func (m model) selectedNeed() (need, bool) {
 }
 
 // loadPanelBody fetches the selected item's full text once, retrying after errors.
-func (m *model) loadPanelBody() tea.Cmd {
+func (m model) loadPanelBody() tea.Cmd {
 	if !m.panelOpen() {
 		return nil
 	}
 	n, ok := m.selectedNeed()
 	if !ok {
 		return nil
-	}
-	if m.bodies == nil {
-		m.bodies = map[string]bodyEntry{}
 	}
 	if e, have := m.bodies[n.ID]; have && e.err == "" {
 		return nil
@@ -468,11 +462,7 @@ func (m model) openPanel() (tea.Model, tea.Cmd) {
 	if !ok {
 		return m, nil
 	}
-	same := m.panelOpen() && m.panel.seat.Addr == t.seat.Addr
-	m.panel, m.mode = t, modePanel
-	if !same {
-		m.panelNeedID = ""
-	}
+	m.panel, m.panelSel, m.panelNeedID, m.mode = t, 0, "", modePanel
 	m.reconcilePanelNeed()
 	return m, tea.Batch(m.loadPanelBody(), m.loadGit(t))
 }
@@ -579,7 +569,9 @@ func (m model) key(k tea.KeyMsg) (tea.Model, tea.Cmd) {
 		m.mode = modePanel
 		n, ok := m.selectedNeed()
 		if !ok {
-			m.setStatus("canceled: item is no longer open")
+			gone := m.panelNeedID
+			m.reconcilePanelNeed()
+			m.setStatus("canceled: " + short(gone) + " is no longer open")
 			return m, nil
 		}
 		switch k.String() {
@@ -597,6 +589,7 @@ func (m model) key(k tea.KeyMsg) (tea.Model, tea.Cmd) {
 		case "esc":
 			m.mode = modePanel
 			m.input.Blur()
+			m.reconcilePanelNeed()
 			return m, nil
 		case "enter":
 			v := strings.TrimSpace(m.input.Value())
@@ -604,7 +597,9 @@ func (m model) key(k tea.KeyMsg) (tea.Model, tea.Cmd) {
 			m.input.Blur()
 			n, ok := m.selectedNeed()
 			if !ok {
-				m.setStatus("canceled: item is no longer open")
+				gone := m.panelNeedID
+				m.reconcilePanelNeed()
+				m.setStatus("canceled: " + short(gone) + " is no longer open")
 				return m, nil
 			}
 			if v == "" {
@@ -628,18 +623,22 @@ func (m model) key(k tea.KeyMsg) (tea.Model, tea.Cmd) {
 			m.movePanelNeed(1)
 			return m, m.loadPanelBody()
 		case "r":
-			if n, ok := m.selectedNeed(); ok {
-				m.panelNeedID, m.mode = n.ID, modeReply
+			if _, ok := m.selectedNeed(); ok {
+				m.mode = modeReply
 				m.input.Placeholder = "your answer · enter sends and closes it · esc cancels"
 				m.input.SetValue("")
-				m.input.Width = m.panelW() - 6
+				pw := m.panelW()
+				if pw == 0 {
+					pw = m.w
+				}
+				m.input.Width = max(1, pw-6)
 				m.input.Focus()
 				return m, textinput.Blink
 			}
 			return m, nil
 		case "x":
-			if n, ok := m.selectedNeed(); ok {
-				m.panelNeedID, m.mode = n.ID, modeConfirm
+			if _, ok := m.selectedNeed(); ok {
+				m.mode = modeConfirm
 			}
 			return m, nil
 		case "c", "enter":
@@ -648,10 +647,7 @@ func (m model) key(k tea.KeyMsg) (tea.Model, tea.Cmd) {
 			return m.startOpen(m.panel)
 		case "t", "e", "p":
 			return m.act(k.String(), m.panel)
-		case "ctrl+r":
-			m.loading = true
-			return m, tea.Batch(loadCmd(), m.loadPanelBody())
-		case "left", "right", "h", "l":
+		case "left", "right", "h", "l", "ctrl+r":
 			// Fall through to the grid: move and follow with the panel.
 		default:
 			return m, nil

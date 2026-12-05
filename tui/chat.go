@@ -268,7 +268,6 @@ func (m *model) renderChat() {
 	m.chatView.Width, m.chatView.Height = dw-4, m.chatHeight()-2
 	m.input.Width = m.w - 6
 	if m.chatSel < 0 || m.chatSel >= len(m.chatMsgs) {
-		m.chatRendered = ""
 		m.chatView.SetContent(sDim.Render("Nothing from or to " + clean(m.chatSeat.Addr) + " yet: no bus messages, and no transcript to read.\nSay something below."))
 		return
 	}
@@ -309,7 +308,7 @@ func (m *model) renderChat() {
 	if c.ID != "" {
 		b = append(b, "", sDim.Render(c.ID))
 	}
-	key := c.ID + "\x00" + c.Kind
+	key := c.ID + c.Kind
 	m.chatView.SetContent(strings.Join(b, "\n"))
 	if key != m.chatRendered {
 		m.chatRendered = key

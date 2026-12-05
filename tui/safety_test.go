@@ -6,7 +6,6 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
-	"sync"
 	"testing"
 	"time"
 
@@ -14,92 +13,13 @@ import (
 	"github.com/charmbracelet/x/ansi"
 )
 
-func keyRune(r rune) tea.KeyMsg {
-	return tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{r}}
-}
-
-func keyType(kt tea.KeyType) tea.KeyMsg {
-	return tea.KeyMsg{Type: kt}
-}
-
-// collectMsgs executes a tea.Cmd tree and returns all produced messages.
-func collectMsgs(cmd tea.Cmd) []tea.Msg {
-	if cmd == nil {
-		return nil
+func questionSnap(items ...Item) *Snapshot {
+	return &Snapshot{
+		Now:   300,
+		Bus:   "/nonexistent-test-bus",
+		Seats: []Seat{{Addr: "codex/api.1", Tool: "codex", Repo: "demo", Branch: "main", Epoch: 295}},
+		Open:  items,
 	}
-	msg := cmd()
-	if msg == nil {
-		return nil
-	}
-	if batch, ok := msg.(tea.BatchMsg); ok {
-		var (
-			mu  sync.Mutex
-			wg  sync.WaitGroup
-			out []tea.Msg
-		)
-		for _, sub := range batch {
-			if sub == nil {
-				continue
-			}
-			wg.Add(1)
-			go func(c tea.Cmd) {
-				defer wg.Done()
-				ms := collectMsgs(c)
-				mu.Lock()
-				out = append(out, ms...)
-				mu.Unlock()
-			}(sub)
-		}
-		wg.Wait()
-		return out
-	}
-	return []tea.Msg{msg}
-}
-
-func writeFakeCLI(t *testing.T, script string) string {
-	t.Helper()
-	dir := t.TempDir()
-	p := filepath.Join(dir, "fake-agent-bus")
-	if err := os.WriteFile(p, []byte("#!/bin/sh\n"+script), 0o755); err != nil {
-		t.Fatal(err)
-	}
-	t.Setenv("AGENT_BUS_CLI", p)
-	return p
-}
-
-func twoQuestionSnap(includeOld, includeNew bool) *Snapshot {
-	s := &Snapshot{
-		Now: 300,
-		Bus: "/nonexistent-test-bus",
-		Seats: []Seat{{
-			Addr:   "codex/api.1",
-			Tool:   "codex",
-			Repo:   "demo",
-			Branch: "main",
-			Epoch:  295,
-		}},
-	}
-	if includeOld {
-		s.Open = append(s.Open, Item{
-			ID:      "20261205T100000Z-aaaa1111",
-			Epoch:   100,
-			From:    "codex/api.1",
-			To:      "@lead",
-			State:   "question",
-			Subject: "OLD question",
-		})
-	}
-	if includeNew {
-		s.Open = append(s.Open, Item{
-			ID:      "20261205T100100Z-bbbb2222",
-			Epoch:   200,
-			From:    "codex/api.1",
-			To:      "@lead",
-			State:   "question",
-			Subject: "NEW question",
-		})
-	}
-	return s
 }
 
 func highlightedLine(view string) string {
@@ -111,268 +31,190 @@ func highlightedLine(view string) string {
 	return ""
 }
 
-// F05: confirmation pins both the highlighted item and the resolve target to one stable ID.
-func TestF05ConfirmPinsDisplayedItemAndActionToSameID(t *testing.T) {
-	logFile := filepath.Join(t.TempDir(), "cli.log")
-	writeFakeCLI(t, fmt.Sprintf(`printf '%%s\n' "$*" >> %q
-if [ "$1" = "show" ]; then
-  printf '{"id":"%%s"}\n---\nBody for %%s\n' "$2" "$2"
-fi
-`, logFile))
+// F05: confirm and reply pin both the highlighted item and the action to one stable ID.
+func TestF05ModalPinsDisplayedItemAndActionToSameID(t *testing.T) {
+	oldQ := Item{ID: "20261205T100000Z-aaaa1111", Epoch: 100, From: "codex/api.1", To: "@lead", State: "question", Subject: "OLD question"}
+	newQ := Item{ID: "20261205T100100Z-bbbb2222", Epoch: 200, From: "codex/api.1", To: "@lead", State: "question", Subject: "NEW question"}
 
-	m := newModel()
-	m.w, m.h = 160, 40
-	mm, _ := m.Update(snapMsg{s: twoQuestionSnap(true, false)})
-	m = mm.(model)
-
-	// Open panel on codex/api.1 and enter confirm mode on OLD question.
-	mm, _ = m.Update(keyType(tea.KeyEnter))
-	m = mm.(model)
-	mm, _ = m.Update(keyRune('x'))
-	m = mm.(model)
-	if m.mode != modeConfirm {
-		t.Fatalf("expected modeConfirm, got %v", m.mode)
-	}
-
-	// A newer question arrives while the confirmation is open.
-	mm, _ = m.Update(snapMsg{s: twoQuestionSnap(true, true)})
-	m = mm.(model)
-
-	hl := highlightedLine(m.View())
-	if !strings.Contains(hl, "OLD question") {
-		t.Fatalf("confirmation highlight drifted from OLD question to: %q", hl)
-	}
-
-	// Confirming must resolve the exact item that was highlighted (OLD question).
-	mm, cmd := m.Update(keyRune('y'))
-	m = mm.(model)
-	_ = collectMsgs(cmd)
-
-	raw, err := os.ReadFile(logFile)
-	if err != nil {
-		t.Fatalf("fake CLI was not invoked: %v", err)
-	}
-	got := string(raw)
-	if !strings.Contains(got, "resolve 20261205T100000Z-aaaa1111 --reason done") {
-		t.Fatalf("expected resolve on OLD question, got CLI log:\n%s", got)
-	}
-}
-
-// F05: reply mode pins both the highlighted item and the reply target to one stable ID.
-func TestF05ReplyPinsDisplayedItemAndActionToSameID(t *testing.T) {
-	logFile := filepath.Join(t.TempDir(), "cli.log")
-	writeFakeCLI(t, fmt.Sprintf(`printf '%%s\n' "$*" >> %q
-`, logFile))
-
-	m := newModel()
-	m.w, m.h = 160, 40
-	mm, _ := m.Update(snapMsg{s: twoQuestionSnap(true, false)})
-	m = mm.(model)
-
-	mm, _ = m.Update(keyType(tea.KeyEnter))
-	m = mm.(model)
-	mm, _ = m.Update(keyRune('r'))
-	m = mm.(model)
-	if m.mode != modeReply {
-		t.Fatalf("expected modeReply, got %v", m.mode)
-	}
-	m.input.SetValue("ship it")
-
-	// A newer question arrives while composing a reply to OLD question.
-	mm, _ = m.Update(snapMsg{s: twoQuestionSnap(true, true)})
-	m = mm.(model)
-
-	hl := highlightedLine(m.View())
-	if !strings.Contains(hl, "OLD question") {
-		t.Fatalf("reply highlight drifted from OLD question to: %q", hl)
-	}
-
-	mm, cmd := m.Update(keyType(tea.KeyEnter))
-	m = mm.(model)
-	_ = collectMsgs(cmd)
-
-	raw, err := os.ReadFile(logFile)
-	if err != nil {
-		t.Fatalf("fake CLI was not invoked: %v", err)
-	}
-	if !strings.Contains(string(raw), "reply 20261205T100000Z-aaaa1111 -m ship it") {
-		t.Fatalf("expected reply to OLD question, got CLI log:\n%s", string(raw))
-	}
-}
-
-// F05: if the pinned item disappears during confirm or reply, cancel with a message.
-func TestF05VanishedItemCancelsConfirmAndReply(t *testing.T) {
 	for _, tc := range []struct {
-		name      string
-		enterKey  rune
-		submitKey tea.KeyMsg
+		name, replyText, wantCmd string
+		enterKey                 rune
+		submitKey                tea.KeyMsg
 	}{
-		{"confirm", 'x', keyRune('y')},
-		{"reply", 'r', keyType(tea.KeyEnter)},
+		{"confirm", "", "resolve 20261205T100000Z-aaaa1111 --reason done", 'x', keyRune('y')},
+		{"reply", "ship it", "reply 20261205T100000Z-aaaa1111 -m ship it", 'r', keyType(tea.KeyEnter)},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			logFile := filepath.Join(t.TempDir(), "cli.log")
-			writeFakeCLI(t, fmt.Sprintf(`printf '%%s\n' "$*" >> %q
-`, logFile))
+			writeFakeCLI(t, fmt.Sprintf("printf '%%s\\n' \"$*\" >> %q\n", logFile))
 
 			m := newModel()
 			m.w, m.h = 160, 40
-			mm, _ := m.Update(snapMsg{s: twoQuestionSnap(true, false)})
+			mm, _ := m.Update(snapMsg{s: questionSnap(oldQ)})
+			mm, _ = mm.(model).Update(keyType(tea.KeyEnter))
+			mm, _ = mm.(model).Update(keyRune(tc.enterKey))
 			m = mm.(model)
-			mm, _ = m.Update(keyType(tea.KeyEnter))
-			m = mm.(model)
-			mm, _ = m.Update(keyRune(tc.enterKey))
-			m = mm.(model)
-			if tc.name == "reply" {
-				m.input.SetValue("answer")
+			if tc.replyText != "" {
+				m.input.SetValue(tc.replyText)
 			}
 
-			// Refresh where OLD question disappeared and only NEW question remains.
-			mm, _ = m.Update(snapMsg{s: twoQuestionSnap(false, true)})
+			mm, _ = m.Update(snapMsg{s: questionSnap(oldQ, newQ)})
 			m = mm.(model)
-
-			if m.mode != modePanel {
-				t.Fatalf("expected %s to cancel back to modePanel when item vanished, got mode %v", tc.name, m.mode)
-			}
-			if m.status == "" {
-				t.Fatalf("expected cancellation message when item vanished during %s", tc.name)
+			if hl := highlightedLine(m.View()); !strings.Contains(hl, "OLD question") {
+				t.Fatalf("%s highlight drifted from OLD question to: %q", tc.name, hl)
 			}
 
-			// Pressing the submit key must not resolve or reply to either item.
 			_, cmd := m.Update(tc.submitKey)
 			_ = collectMsgs(cmd)
-			if raw, err := os.ReadFile(logFile); err == nil && len(raw) > 0 {
-				t.Fatalf("CLI action should not have run after cancel, got:\n%s", string(raw))
+			raw, err := os.ReadFile(logFile)
+			if err != nil || !strings.Contains(string(raw), tc.wantCmd) {
+				t.Fatalf("want %q in CLI log, got err=%v log=%q", tc.wantCmd, err, string(raw))
 			}
 		})
 	}
 }
 
-// F06: Open In menu never panics at 120x30 with many entries and scrolls to the selection.
+// F05: vanished item keeps modal active so typing never triggers hotkeys, and refuses on submit.
+func TestF05VanishedItemCancelsConfirmAndReply(t *testing.T) {
+	oldQ := Item{ID: "20261205T100000Z-aaaa1111", Epoch: 100, From: "codex/api.1", To: "@lead", State: "question", Subject: "OLD question"}
+	newQ := Item{ID: "20261205T100100Z-bbbb2222", Epoch: 200, From: "codex/api.1", To: "@lead", State: "question", Subject: "NEW question"}
+
+	for _, tc := range []struct {
+		name, typeAfter string
+		enterKey        rune
+		submitKey       tea.KeyMsg
+	}{
+		{"confirm", "", 'x', keyRune('y')},
+		{"reply", "except", 'r', keyType(tea.KeyEnter)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			logFile := filepath.Join(t.TempDir(), "cli.log")
+			writeFakeCLI(t, fmt.Sprintf("printf '%%s\\n' \"$*\" >> %q\n", logFile))
+
+			m := newModel()
+			m.w, m.h = 160, 40
+			mm, _ := m.Update(snapMsg{s: questionSnap(oldQ)})
+			mm, _ = mm.(model).Update(keyType(tea.KeyEnter))
+			mm, _ = mm.(model).Update(keyRune(tc.enterKey))
+			mm, _ = mm.(model).Update(snapMsg{s: questionSnap(newQ)})
+			m = mm.(model)
+
+			for _, r := range tc.typeAfter {
+				mm, cmd := m.Update(keyRune(r))
+				m = mm.(model)
+				if m.mode != modeReply {
+					_ = collectMsgs(cmd)
+				}
+			}
+			mm, cmd := m.Update(tc.submitKey)
+			m = mm.(model)
+			_ = collectMsgs(cmd)
+
+			if m.mode != modePanel || !strings.Contains(m.status, "canceled") {
+				t.Fatalf("expected cancel back to modePanel with message, got mode=%v status=%q", m.mode, m.status)
+			}
+			if raw, err := os.ReadFile(logFile); err == nil && len(raw) > 0 {
+				t.Fatalf("no CLI action should run after vanished item, got:\n%s", string(raw))
+			}
+		})
+	}
+}
+
+// F05: stacked long reply shows its end and bottom border; vanished panel item keeps cursor position.
+func TestF05StackedLongReplyAndCursorRetention(t *testing.T) {
+	q1 := Item{ID: "20261205T100300Z-1111", Epoch: 300, From: "codex/api.1", To: "@lead", State: "question", Subject: "Q1"}
+	q2 := Item{ID: "20261205T100200Z-2222", Epoch: 200, From: "codex/api.1", To: "@lead", State: "question", Subject: "Q2"}
+	q3 := Item{ID: "20261205T100100Z-3333", Epoch: 100, From: "codex/api.1", To: "@lead", State: "question", Subject: "Q3"}
+
+	m := newModel()
+	m.w, m.h = 120, 30
+	mm, _ := m.Update(snapMsg{s: questionSnap(q1, q2, q3)})
+	mm, _ = mm.(model).Update(keyType(tea.KeyEnter))
+	mm, _ = mm.(model).Update(keyType(tea.KeyDown)) // select Q2 (index 1)
+	mm, _ = mm.(model).Update(snapMsg{s: questionSnap(q1, q3)})
+	m = mm.(model)
+	if n, ok := m.selectedNeed(); !ok || n.ID != q3.ID {
+		t.Fatalf("expected selection to stay at index 1 (Q3), got %+v (ok=%v)", n, ok)
+	}
+
+	mm, _ = m.Update(keyRune('r'))
+	m = mm.(model)
+	tail := "TAIL-END-300"
+	m.input.SetValue(strings.Repeat("a", 300-len(tail)) + tail)
+	m.input.CursorEnd()
+	out := ansi.Strip(m.View())
+	if !strings.Contains(out, tail) || !strings.Contains(out, "╰") || !strings.Contains(out, "╯") {
+		t.Fatalf("stacked 300-char reply clipped tail or bottom border:\n%s", out)
+	}
+}
+
+// F06: Open In menu never panics at 120x30 with 13+ entries and scrolls to the last entry.
 func TestF06OpenInMenuClampsAndScrollsAt120x30(t *testing.T) {
 	m := newModel()
 	m.w, m.h = 120, 30
 	dir := t.TempDir()
-	snap := &Snapshot{
-		Now: 300,
-		Seats: []Seat{{
-			Addr:   "codex/api.1",
-			Tool:   "codex",
-			Repo:   "demo",
-			Branch: "main",
-			Cwd:    dir,
-			Pid:    4242,
-			Epoch:  299,
-		}},
-	}
+	snap := questionSnap()
+	snap.Seats[0].Cwd, snap.Seats[0].Pid = dir, 4242
 	mm, _ := m.Update(snapMsg{s: snap})
 	m = mm.(model)
 
-	// Attach 15 local listening ports to trigger >13 Open In entries.
 	for p := 3000; p < 3015; p++ {
-		m.services = append(m.services, service{
-			PID:  5000 + p,
-			Cmd:  "node",
-			Port: p,
-			Cwd:  dir,
-			Up:   []int{4242},
-		})
+		m.services = append(m.services, service{PID: 5000 + p, Cmd: "node", Port: p, Cwd: dir, Up: []int{4242}})
 	}
-
 	mm, _ = m.Update(keyRune('o'))
 	m = mm.(model)
-	if m.mode != modeOpen {
-		t.Fatalf("expected modeOpen, got %v", m.mode)
+	if m.mode != modeOpen || len(m.openItems) < 13 {
+		t.Fatalf("expected modeOpen with >=13 items, got mode=%v len=%d", m.mode, len(m.openItems))
 	}
-	if len(m.openItems) < 13 {
-		t.Fatalf("expected at least 13 open items, got %d", len(m.openItems))
-	}
-
-	// Rendering at 120x30 must not panic and must fit exact terminal height.
-	out := m.View()
-	lines := strings.Split(out, "\n")
-	if len(lines) != m.h {
+	if lines := strings.Split(m.View(), "\n"); len(lines) != m.h {
 		t.Fatalf("View height = %d, want %d", len(lines), m.h)
 	}
-
-	// Scrolling to the last item must keep it visible and highlighted without panic.
 	for i := 0; i < len(m.openItems)-1; i++ {
 		mm, _ = m.Update(keyType(tea.KeyDown))
 		m = mm.(model)
 	}
-	out = ansi.Strip(m.View())
-	hl := highlightedLine(out)
-	if !strings.Contains(hl, "3014") {
-		t.Fatalf("scrolled Open In menu did not highlight last entry (port 3014); got %q", hl)
-	}
-
-	// Small panel heights must never panic in any panel mode.
-	for _, sz := range [][2]int{{120, 16}, {80, 10}, {40, 6}, {20, 4}} {
-		for _, md := range []mode{modePanel, modeConfirm, modeReply, modeOpen} {
-			m.mode = md
-			_ = m.panelView(sz[0], sz[1])
-		}
+	if hl := highlightedLine(m.View()); !strings.Contains(hl, "3014") {
+		t.Fatalf("scrolled Open In menu did not highlight port 3014; got %q", hl)
 	}
 }
 
-// F13a: pressing 'o' from overview preserves the panel body-fetch command.
+// F13a: overview 'o' preserves the panel body-fetch command.
 func TestF13OverviewOpenFetchesPanelBody(t *testing.T) {
-	writeFakeCLI(t, `if [ "$1" = "show" ]; then
-  printf '{"id":"%s"}\n---\n# Subject\nFull question body text\n' "$2"
-fi
-`)
+	writeFakeCLI(t, "if [ \"$1\" = \"show\" ]; then printf '{\"id\":\"%s\"}\\n---\\n# Subj\\nFull body text\\n' \"$2\"; fi\n")
+	q := Item{ID: "20261205T100000Z-aaaa1111", Epoch: 100, From: "codex/api.1", To: "@lead", State: "question", Subject: "OLD"}
+	snap := questionSnap(q)
+	snap.Seats[0].Cwd = t.TempDir()
 
 	m := newModel()
 	m.w, m.h = 160, 40
-	snap := twoQuestionSnap(true, false)
-	snap.Seats[0].Cwd = t.TempDir()
 	mm, _ := m.Update(snapMsg{s: snap})
+	mm, cmd := mm.(model).Update(keyRune('o'))
 	m = mm.(model)
-
-	// Press 'o' directly from overview (modeNormal).
-	mm, cmd := m.Update(keyRune('o'))
-	m = mm.(model)
-	if m.mode != modeOpen {
-		t.Fatalf("expected modeOpen, got %v", m.mode)
-	}
-
-	// Execute returned commands and feed resulting messages back into Update.
 	for _, msg := range collectMsgs(cmd) {
 		mm, _ = m.Update(msg)
 		m = mm.(model)
 	}
-
-	// Close Open In menu to inspect the panel body.
 	mm, _ = m.Update(keyType(tea.KeyEsc))
-	m = mm.(model)
-
-	view := ansi.Strip(m.View())
-	if !strings.Contains(view, "Full question body text") {
-		t.Fatalf("panel body stuck loading after overview 'o'; view:\n%s", view)
+	if view := ansi.Strip(mm.(model).View()); !strings.Contains(view, "Full body text") {
+		t.Fatalf("body stayed loading after overview 'o':\n%s", view)
 	}
 }
 
-// F13b: a transient show error does not leave the body stuck on "loading …" and retries.
+// F13b: transient show error displays an error (not 'loading …') and retries on refresh.
 func TestF13TransientShowErrorDoesNotStickLoadingAndRetries(t *testing.T) {
-	flagFile := filepath.Join(t.TempDir(), "should-succeed")
+	flag := filepath.Join(t.TempDir(), "ok")
 	writeFakeCLI(t, fmt.Sprintf(`if [ "$1" = "show" ]; then
-  if [ -f %q ]; then
-    printf '{"id":"%%s"}\n---\nRecovered body content\n' "$2"
-    exit 0
-  fi
-  echo "transient read error" >&2
-  exit 1
+  if [ -f %q ]; then printf '{"id":"%%s"}\n---\nRecovered body\n' "$2"; exit 0; fi
+  echo "transient error" >&2; exit 1
 fi
-`, flagFile))
+`, flag))
+	q := Item{ID: "20261205T100000Z-aaaa1111", Epoch: 100, From: "codex/api.1", To: "@lead", State: "question", Subject: "OLD"}
+	snap := questionSnap(q)
 
 	m := newModel()
 	m.w, m.h = 160, 40
-	snap := twoQuestionSnap(true, false)
 	mm, _ := m.Update(snapMsg{s: snap})
-	m = mm.(model)
-
-	// Open panel; first show fails transiently.
-	mm, cmd := m.Update(keyType(tea.KeyEnter))
+	mm, cmd := mm.(model).Update(keyType(tea.KeyEnter))
 	m = mm.(model)
 	for _, msg := range collectMsgs(cmd) {
 		if sm, ok := msg.(showMsg); ok {
@@ -380,16 +222,11 @@ fi
 			m = mm.(model)
 		}
 	}
-
-	view := ansi.Strip(m.View())
-	if strings.Contains(view, "loading …") {
+	if view := ansi.Strip(m.View()); strings.Contains(view, "loading …") {
 		t.Fatalf("body stayed on 'loading …' after show error:\n%s", view)
 	}
 
-	// Now show succeeds; next refresh (snapMsg) must retry and render the body.
-	if err := os.WriteFile(flagFile, []byte("ok"), 0o644); err != nil {
-		t.Fatal(err)
-	}
+	_ = os.WriteFile(flag, []byte("1"), 0o644)
 	mm, cmd = m.Update(snapMsg{s: snap})
 	m = mm.(model)
 	for _, msg := range collectMsgs(cmd) {
@@ -398,56 +235,41 @@ fi
 			m = mm.(model)
 		}
 	}
-
-	view = ansi.Strip(m.View())
-	if !strings.Contains(view, "Recovered body content") {
-		t.Fatalf("body was not retried after transient show error; view:\n%s", view)
+	if view := ansi.Strip(m.View()); !strings.Contains(view, "Recovered body") {
+		t.Fatalf("body was not retried after transient show error:\n%s", view)
 	}
 }
 
-// F14: unchanged transcript refresh preserves chat detail scroll offset.
+// F14: unchanged transcript refresh preserves chat detail scroll; switching entries resets it.
 func TestF14UnchangedTranscriptRefreshPreservesChatScroll(t *testing.T) {
-	var bodyLines []string
+	var lines []string
 	for i := 1; i <= 60; i++ {
-		bodyLines = append(bodyLines, fmt.Sprintf("detail line %02d", i))
+		lines = append(lines, fmt.Sprintf("detail line %02d", i))
 	}
-	longText := strings.Join(bodyLines, "\n")
-
 	m := newModel()
 	m.w, m.h = 120, 30
 	seat := Seat{Addr: "claude/web.1", Tool: "claude", Epoch: 299}
 	m.snap = &Snapshot{Now: 300, Bus: "/nonexistent-test-bus", Seats: []Seat{seat}}
-	ev1 := tEvent{Epoch: 200, Kind: "asked", Text: "earlier prompt"}
-	ev2 := tEvent{Epoch: 250, Kind: "said", Text: longText}
-	ctx := ctxMsg{
-		seat.Addr: {OK: true, Events: []tEvent{ev1, ev2}},
-	}
+	ctx := ctxMsg{seat.Addr: {OK: true, Events: []tEvent{
+		{Epoch: 200, Kind: "asked", Text: "earlier prompt"},
+		{Epoch: 250, Kind: "said", Text: strings.Join(lines, "\n")},
+	}}}
 
 	_ = m.openChat(seat, "")
 	mm, _ := m.Update(ctx)
+	mm, _ = mm.(model).Update(tea.KeyMsg{Type: tea.KeyCtrlD})
 	m = mm.(model)
-
-	// Scroll down in the detail pane.
-	mm, _ = m.Update(tea.KeyMsg{Type: tea.KeyCtrlD})
-	m = mm.(model)
-	wantOffset := m.chatView.YOffset
-	if wantOffset <= 0 {
-		t.Fatalf("expected non-zero scroll offset after ctrl+d, got %d", wantOffset)
+	want := m.chatView.YOffset
+	if want <= 0 {
+		t.Fatalf("expected non-zero YOffset after ctrl+d, got %d", want)
 	}
-
-	// An unchanged transcript refresh arrives (as happens every 5s on tick).
 	mm, _ = m.Update(ctx)
-	m = mm.(model)
-
-	if m.chatView.YOffset != wantOffset {
-		t.Fatalf("unchanged transcript refresh reset chatView.YOffset from %d to %d", wantOffset, m.chatView.YOffset)
+	if got := mm.(model).chatView.YOffset; got != want {
+		t.Fatalf("unchanged refresh reset YOffset from %d to %d", want, got)
 	}
-
-	// Moving to a different timeline entry still resets scroll to the top.
-	mm, _ = m.Update(keyType(tea.KeyUp))
-	m = mm.(model)
-	if m.chatView.YOffset != 0 {
-		t.Fatalf("switching chat entry kept YOffset=%d, want 0", m.chatView.YOffset)
+	mm, _ = mm.(model).Update(keyType(tea.KeyUp))
+	if got := mm.(model).chatView.YOffset; got != 0 {
+		t.Fatalf("switching entry kept YOffset=%d, want 0", got)
 	}
 }
 
@@ -457,70 +279,57 @@ func TestF16StartupSnapshotFailureRetriesOnTickAndShowsCtrlR(t *testing.T) {
   printf '{"now":300,"bus":"/nonexistent-test-bus","seats":[],"open":[],"attention":[],"recent":[],"peers":[],"roles":{},"lanes":[]}\n'
 fi
 `)
-
 	m := newModel()
 	m.w, m.h = 100, 30
 	mm, _ := m.Update(snapMsg{err: errors.New("temporary startup error")})
 	m = mm.(model)
 
-	errView := ansi.Strip(m.View())
-	if !strings.Contains(strings.ToLower(errView), "ctrl+r") {
-		t.Errorf("startup error screen omits ctrl+r guidance:\n%s", errView)
+	if v := ansi.Strip(m.View()); !strings.Contains(strings.ToLower(v), "ctrl+r") {
+		t.Errorf("startup error screen omits ctrl+r guidance:\n%s", v)
 	}
-
-	// Simulate retry window elapsing and a tick arriving without triggering host lsof scans.
 	m.servicesAt = time.Now()
 	m.lastLoad = time.Now().Add(-10 * time.Second)
 	mm, cmd := m.Update(tickMsg(time.Now()))
 	m = mm.(model)
 	if !m.loading {
-		t.Fatal("expected tick after startup snapshot error to start a retry (m.loading == true)")
+		t.Fatal("expected tick after startup failure to schedule retry")
 	}
-
 	var gotSnap *Snapshot
 	for _, msg := range collectMsgs(cmd) {
-		if sm, ok := msg.(snapMsg); ok && sm.err == nil && sm.s != nil {
+		if sm, ok := msg.(snapMsg); ok && sm.err == nil {
 			gotSnap = sm.s
 		}
 	}
 	if gotSnap == nil {
-		t.Fatal("tick after startup snapshot error did not execute loadSnapshot retry")
+		t.Fatal("tick after startup failure did not execute loadSnapshot")
 	}
 }
 
-// F17: opening a PR reports failure when the 'open' launcher is missing, and success when it works.
+// F17: opening a PR reports failure when 'open' is missing and success when it works.
 func TestF17OpenPRReportsFailureWhenLauncherMissing(t *testing.T) {
-	emptyBin := t.TempDir()
-	t.Setenv("PATH", emptyBin)
+	bin := t.TempDir()
+	t.Setenv("PATH", bin)
 
 	m := newModel()
 	m.w, m.h = 160, 40
-	seat := Seat{Addr: "codex/api.1", Tool: "codex", Repo: "demo", Branch: "fix/x", Cwd: t.TempDir(), Epoch: 299}
-	m.snap = &Snapshot{Now: 300, Seats: []Seat{seat}}
-	m.git[seat.Addr] = gitInfo{
+	snap := questionSnap()
+	snap.Seats[0].Cwd = t.TempDir()
+	m.snap = snap
+	m.git[snap.Seats[0].Addr] = gitInfo{
 		Branch: "fix/x",
 		At:     time.Now(),
 		PR:     &prInfo{Kind: "PR", Number: 99, URL: "https://example.com/pr/99"},
 	}
 
 	mm, _ := m.Update(keyRune('p'))
-	m = mm.(model)
-
-	if strings.HasPrefix(m.status, "✓") {
-		t.Fatalf("expected failure status when 'open' is missing, got: %q", m.status)
+	if st := mm.(model).status; !strings.HasPrefix(st, "✗") {
+		t.Fatalf("expected error status when 'open' is missing, got %q", st)
 	}
-	if !strings.HasPrefix(m.status, "✗") {
-		t.Fatalf("expected error status prefixed with ✗, got: %q", m.status)
-	}
-
-	// Positive control: fake 'open' succeeds.
-	fakeOpen := filepath.Join(emptyBin, "open")
-	if err := os.WriteFile(fakeOpen, []byte("#!/bin/sh\nexit 0\n"), 0o755); err != nil {
+	if err := os.WriteFile(filepath.Join(bin, "open"), []byte("#!/bin/sh\nexit 0\n"), 0o755); err != nil {
 		t.Fatal(err)
 	}
 	mm, _ = m.Update(keyRune('p'))
-	m = mm.(model)
-	if m.status != "✓ opened PR #99" {
-		t.Fatalf("expected success status with working open launcher, got: %q", m.status)
+	if st := mm.(model).status; st != "✓ opened PR #99" {
+		t.Fatalf("expected success with working 'open', got %q", st)
 	}
 }

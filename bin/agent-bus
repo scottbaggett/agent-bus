@@ -3604,7 +3604,7 @@ retire_never() {
 # One pass of the reaper over this repo's seats. Needs watch_repo's locals:
 # seats, items-independent ledger lookups, terms, lead, exempt, pms, now.
 watch_retire() { # mode
-  local mode="$1" after row addr t st cwd branch done_why act_at lastp sib sa target stacks p hint
+  local mode="$1" after row addr t st cwd branch done_why act_at lastp sib sa target stacks p hint sib_open saddr scwd sbr
   after=$(watch_conf retire_after 1800)
   local sent; sent=$(lq '[$L[] | select(.kind == "msg" and sup) | {to, id}] | group_by(.to) | map({(.[0].to): map(.id)}) | add // {}')
   local openids; openids=$(lq 'closed($L) as $c | [$L[] | select(.kind == "msg" and sup and ($c[.id] | not)) | .id]')
@@ -3628,14 +3628,28 @@ watch_retire() { # mode
       esac
     fi
     [ -n "$done_why" ] || continue
-    # Idle long enough, across every worktree its session works in?
-    act_at=0
+    # Idle long enough, and every sibling seat of this session also finished?
+    act_at=0; sib_open=0
     while IFS= read -r sib; do
       [ -n "$sib" ] || continue
-      lastp=$(jq -r --arg a "$(jq -r .addr <<<"$sib")" '.[$a] // 0' <<<"$rmsgs")
+      saddr=$(jq -r .addr <<<"$sib")
+      lastp=$(jq -r --arg a "$saddr" '.[$a] // 0' <<<"$rmsgs")
       sa=$(seat_activity "$sib" "$lastp" "$terms" "$now"); (( sa > act_at )) && act_at=$sa
+      [ "$saddr" = "$addr" ] && continue
+      scwd=$(jq -r '.cwd // ""' <<<"$sib"); sbr=$(jq -r '.branch // ""' <<<"$sib")
+      if jq -e --arg a "$saddr" --argjson open "$openids" '(.[$a] // []) as $m | ($m | length) > 0 and ($m | all(. as $i | $open | index($i) == null))' <<<"$sent" >/dev/null; then
+        continue
+      fi
+      case "$sbr" in main|master|develop)
+        jq -e --arg a "$saddr" '(.[$a] // []) | length == 0' <<<"$sent" >/dev/null && continue ;;
+      esac
+      case "$(branch_review_state "$scwd" "$sbr")" in
+        merged|closed) continue ;;
+      esac
+      sib_open=1; break
     done < <(jq -c --argjson r "$row" '.[] | select(.addr == $r.addr or ((.session // "local") != "local"
                and .session == $r.session and (.tool // "") == ($r.tool // "")))' <<<"$seats")
+    (( sib_open )) && continue
     (( now - act_at >= after )) || continue
     target=$(pm_for "$(jq -r '.lane // ""' <<<"$row")" "$addr")
     if ! worktree_saved "$cwd"; then

@@ -1570,5 +1570,71 @@ t0=$(date +%s); PATH="$PA2/sshbin:$PATH" AGENT_BUS_NO_PUSH=0 p2 post --to shell/
 sleep 6; rm -rf "$PA2" "$EV"
 rm -rf "$PA" "$PB"
 
+# --- audit F20-F24: role triage, refile sweep, clock-skew gc, multiline subject, claim race ---
+CF=$(mktemp -d)
+
+# F20: named-role work shows its live holder in triage, not (no PM) / GONE
+f20() { AGENT_BUS_HOME="$CF/b20" AGENT_BUS_SESSION="$1" AGENT_BUS_TOOL=claude AGENT_BUS_WT="$2" "$BIN" "${@:3}"; }
+REL=$(f20 rel wrel whoami | awk '/^seat/{print $2}')
+f20 rel wrel role release >/dev/null
+f20 w1 ww1 post --to @release --state handoff -m '# cut release' >/dev/null
+out=$(f20 w1 ww1 triage)
+assert_has "F20: triage shows live named-role holder as owner" "owner $REL" "$out"
+assert_lacks "F20: triage does not mark named-role work GONE" "GONE" "$out"
+
+# F21: refiling existing work into a lane swept before the refiling keeps it open
+f21() { AGENT_BUS_HOME="$CF/b21" AGENT_BUS_SESSION="$1" AGENT_BUS_TOOL=claude AGENT_BUS_WT="$2" "$BIN" "${@:3}"; }
+f21 pm wpm role pm >/dev/null
+f21 w1 ww1 lane alpha >/dev/null
+fid=$(f21 w1 ww1 post --to @pm --state question -m '# stays open after refile' | idof)
+f21 pm wpm lane beta sweep --older 0 --reason cleanup >/dev/null
+f21 pm wpm file "$fid" beta >/dev/null
+out=$(f21 pm wpm triage --lane beta)
+assert_has "F21: refiled item stays open after an earlier sweep on target lane" "$fid" "$out"
+
+# F22: gc keeps a close row whose closed message is newer than the retention cutoff
+f22() { AGENT_BUS_HOME="$CF/b22" AGENT_BUS_SESSION="$1" AGENT_BUS_TOOL=claude AGENT_BUS_WT="$2" "$BIN" "${@:3}"; }
+f22 pm wpm role pm >/dev/null
+gid=$(f22 w1 ww1 post --to @pm --state question -m '# skewed close' | idof)
+f22 pm wpm resolve "$gid" --reason done >/dev/null
+cut22=$(( $(date -u +%s) - 14 * 86400 ))
+jq -c --arg id "$gid" --argjson m "$((cut22 + 120))" --argjson r "$((cut22 - 120))" '
+  if .kind == "msg" and .id == $id then .epoch = $m
+  elif .kind == "resolve" and .msg == $id then .epoch = $r
+  else . end' "$CF/b22/ledger.jsonl" >"$CF/b22/ledger.tmp" && mv "$CF/b22/ledger.tmp" "$CF/b22/ledger.jsonl"
+f22 pm wpm gc >/dev/null
+assert_has "F22: gc does not reopen closed work under peer clock skew" "no open work" "$(f22 pm wpm triage)"
+
+# F23: explicit multiline --subject collapses newlines instead of splitting packets or polluting read cursor
+f23() { AGENT_BUS_HOME="$CF/b23" AGENT_BUS_SESSION="$1" AGENT_BUS_TOOL=claude AGENT_BUS_WT="$2" "$BIN" "${@:3}"; }
+R23=$(f23 r wr whoami | awk '/^seat/{print $2}')
+f23 w ww post --to "$R23" --subject $'line one\nline two' -m 'body one' >/dev/null
+f23 w ww post --to "$R23" --subject 'second packet' -m 'body two' >/dev/null
+out=$(f23 r wr read)
+assert_has "F23: both packets render" "[2]" "$out"
+assert_lacks "F23: multiline subject does not create a phantom third packet" "[3]" "$out"
+r23_state="$CF/b23/state/$(printf '%s' "$R23" | tr '/' '_').json"
+assert_eq "F23: read cursor records only the 2 real packet ids" "2" "$(jq '.read | length' "$r23_state")"
+assert_lacks "F23: subject tail does not enter read cursor" "line two" "$(cat "$r23_state")"
+
+# F24: concurrent claims of one resource serialize cleanly with one winner and structured conflicts
+f24() { AGENT_BUS_HOME="$CF/b24" AGENT_BUS_SESSION="$1" AGENT_BUS_TOOL=claude AGENT_BUS_WT="$2" "$BIN" "${@:3}"; }
+for i in 1 2 3 4 5 6 7 8; do f24 "s$i" "w$i" who >/dev/null; done
+pids=""
+for i in 1 2 3 4 5 6 7 8; do
+  ( rc=0; f24 "s$i" "w$i" claim ticket:race-1 >"$CF/c$i.out" 2>&1 || rc=$?; echo "$rc" >"$CF/c$i.rc" ) &
+  pids="$pids $!"
+done
+for pid in $pids; do wait "$pid" || true; done
+c_err=0; c_won=0; c_con=0
+for i in 1 2 3 4 5 6 7 8; do
+  [ "$(cat "$CF/c$i.rc")" = 0 ] || c_err=$((c_err + 1))
+  grep -Fq 'claimed ticket:race-1' "$CF/c$i.out" && c_won=$((c_won + 1))
+  grep -Fq 'CONTESTED ticket:race-1' "$CF/c$i.out" && c_con=$((c_con + 1))
+done
+assert_eq "F24: concurrent claims produce no errors, 1 winner, 7 conflicts" "0 1 7" "$c_err $c_won $c_con"
+
+rm -rf "$CF"
+
 printf '\n%d passed, %d failed\n' "$pass" "$fail"
 ((fail == 0))

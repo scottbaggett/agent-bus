@@ -842,8 +842,8 @@ PY_SOCKET
   agh() { printf '{"conversationId":"conv-1","cwd":"%s","hookEventName":"%s","continuationActive":false}' "$ROOT" "$2" \
     | AGENT_BUS_WT=wagd "$BIN" antigravity-hook "$1"; }
   agh session-start SessionStart >/dev/null
-  AGD_SEAT=$(AGENT_BUS_TOOL=antigravity AGENT_BUS_SESSION=local AGENT_BUS_WT=wagd "$BIN" whoami | awk '/^seat/{print $2}')
-  assert_eq "the hook's seat is the antigravity seat for that worktree" "antigravity/wagd" "$AGD_SEAT"
+  AGD_SEAT=$(AGENT_BUS_TOOL=antigravity AGENT_BUS_SESSION=conv-1 AGENT_BUS_WT=wagd "$BIN" whoami | awk '/^seat/{print $2}')
+  assert_eq "the hook's seat belongs to its conversation" "antigravity/wagd" "${AGD_SEAT%.*}"
   seat o3 claude wx post --to "$AGD_SEAT" --state needs-review -m '# review from the bus' >/dev/null
   out=$(agh session-start SessionStart)
   assert_has "SessionStart injects the packet as a system message" "review from the bus" "$(jq -r '.injectSteps[0].systemMessage.systemMessage' <<<"$out")"
@@ -857,6 +857,16 @@ PY_SOCKET
   assert_has "with the work as the reason" "too soon" "$(jq -r .reason <<<"$out")"
   assert_eq "and lets it stop once nothing waits" "{}" "$(agh stop Stop)"
   assert_eq "an unknown event answers {}" "{}" "$(agh nonsense X)"
+  # The agent runs bus commands from another folder: same conversation, so a
+  # packet to that seat reaches the conversation's hook.
+  OTHER=$(env -u AGENT_BUS_TOOL -u AGENT_BUS_SESSION ANTIGRAVITY_CONVERSATION_ID=conv-1 AGENT_BUS_WT=wother "$BIN" whoami | awk '/^seat/{print $2}')
+  assert_eq "a command run by an Antigravity agent is its conversation's seat" "antigravity/wother" "${OTHER%.*}"
+  assert_eq "with the conversation's id as its session" "${AGD_SEAT##*.}" "${OTHER##*.}"
+  env -u AGENT_BUS_TOOL -u AGENT_BUS_SESSION ANTIGRAVITY_CONVERSATION_ID=conv-1 AGENT_BUS_WT=wother "$BIN" who >/dev/null
+  seat o3 claude wx post --to "$OTHER" --state handoff -m '# sent to the other folder seat' >/dev/null
+  out=$(AGENT_BUS_ANTIGRAVITY_POLL=0 agh pre-invocation PreInvocation)
+  assert_has "its hook delivers a packet sent to its seat in another folder" "sent to the other folder seat" \
+    "$(jq -r '.injectSteps[0].systemMessage.systemMessage // ""' <<<"$out")"
   rm -rf "$AGD"
   # A claim left by an ended seat doesn't block.
   seat h2 opencode wheir claim src/left.ts >/dev/null

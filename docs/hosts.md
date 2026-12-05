@@ -120,9 +120,12 @@ agent-bus codex enable       # resume, or connect manually without hooks
     at most once every 10s per conversation (`AGENT_BUS_ANTIGRAVITY_POLL`).
   - **Stop:** while the agent owns unread work, `decision: continue` with
     that work as the reason, as Claude's Stop hook does.
-- **Seat:** commands run by the desktop app's agent (under its language
-  server) or under `agy` are an `antigravity` seat, so the hooks and the
-  agent's own `agent-bus read` share one seat per worktree.
+- **Seat:** one per conversation. Antigravity gives every command its agent
+  runs `ANTIGRAVITY_CONVERSATION_ID`, and the hooks get `conversationId` on
+  stdin. That id is the seat's session, so the seats a conversation makes in
+  different folders share their packets, and its hooks deliver packets sent to
+  any of them. Commands under `agy` or the desktop app without the id are
+  still `antigravity` seats, found by their parent process.
 - **Idle:** no hook fires while a desktop conversation sits idle, and the app
   offers no supported way to start a turn, so a packet waits for its next turn.
   An `agy` session in a Herdr terminal is also woken by a typed line there

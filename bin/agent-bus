@@ -729,7 +729,9 @@ cmd_ack() {
 mark_read() {
   local now; now=$(now_epoch)
   state_update '.read = ((.read // []) + $ids | unique | .[-500:]) | .read_at = $now' --argjson ids "$1" --argjson now "$now"
-  [ "$TOOL" = codex ] && [ "$SESSION" != local ] && (SEAT="codex-thread-$SESSION" state_update '.read_at = $now' --argjson now "$now") || true
+  if [ "$TOOL" = codex ] && [[ "$SESSION" =~ ^[[:xdigit:]]{8}-[[:xdigit:]]{4}-[[:xdigit:]]{4}-[[:xdigit:]]{4}-[[:xdigit:]]{12}$ ]]; then
+    (SEAT="codex-thread-$SESSION" state_update '.read_at = $now' --argjson now "$now") || true
+  fi
 }
 reset_wake() { state_update '.wakes = 0'; }
 

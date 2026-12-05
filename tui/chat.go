@@ -191,6 +191,7 @@ func (m *model) openChat(s Seat, peer string) tea.Cmd {
 	m.chatStamp = ""
 	m.chatNote = ""
 	m.chatSel, m.chatFollow = 0, true
+	m.chatRendered = ""
 	m.input.Placeholder = "message it as you, via the bus · it sees it on its next turn · enter sends"
 	m.input.SetValue("")
 	m.input.Width = m.w - 6
@@ -307,8 +308,14 @@ func (m *model) renderChat() {
 	if c.ID != "" {
 		b = append(b, "", sDim.Render(c.ID))
 	}
+	key := c.ID + c.Kind
 	m.chatView.SetContent(strings.Join(b, "\n"))
-	m.chatView.GotoTop()
+	if key != m.chatRendered {
+		m.chatRendered = key
+		m.chatView.GotoTop()
+	} else {
+		m.chatView.SetYOffset(m.chatView.YOffset)
+	}
 }
 
 func (m model) chatWidths() (int, int) {

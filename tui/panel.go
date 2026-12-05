@@ -22,9 +22,9 @@ func (m model) panelView(w, h int) string {
 	if len(ns) > 0 {
 		title := fmt.Sprintf("Waiting on you · %d", len(ns))
 		b = append(b, lipgloss.NewStyle().Foreground(cBad).Bold(true).Render(title), "")
-		for i, n := range ns {
+		for _, n := range ns {
 			line := sDim.Render(fit(ago(m.snap.Now, n.Epoch), 4)) + " " + kindStyle(n.State).Render(n.State) + "  " + clean(n.Subject)
-			if i == m.panelSel {
+			if n.ID == m.panelNeedID {
 				line = sSel.Render(fit("› "+ansiStrip(line), inner))
 			} else {
 				line = "  " + fit(line, inner-2)
@@ -33,13 +33,16 @@ func (m model) panelView(w, h int) string {
 		}
 		if n, ok := m.selectedNeed(); ok {
 			b = append(b, "", sDim.Render(strings.Repeat("─", inner)), "")
-			body, have := m.bodies[n.ID]
+			entry, have := m.bodies[n.ID]
+			var body string
 			switch {
-			case !have || body == "":
+			case !have || (entry.text == "" && entry.err == ""):
 				body = sDim.Render("loading …")
+			case entry.err != "":
+				body = lipgloss.NewStyle().Foreground(cBad).Width(inner).Render("could not load body: " + entry.err + " (ctrl+r to retry)")
 			default:
 				// The subject line is a markdown heading; show it as bold text.
-				first, rest, _ := strings.Cut(clean2(body), "\n")
+				first, rest, _ := strings.Cut(clean2(entry.text), "\n")
 				first = lipgloss.NewStyle().Bold(true).Render(strings.TrimLeft(first, "# "))
 				body = lipgloss.NewStyle().Width(inner).Render(first + "\n" + rest)
 			}
@@ -51,12 +54,30 @@ func (m model) panelView(w, h int) string {
 	var foot []string
 	switch m.mode {
 	case modeReply:
-		foot = []string{sAccent.Render("Your answer to " + friendlyName(s.Addr)), m.input.View()}
+		label := "Your answer to " + friendlyName(s.Addr)
+		if n, ok := m.selectedNeed(); ok {
+			label += " · " + short(n.ID)
+		} else {
+			label = short(m.panelNeedID) + " is no longer open · esc cancels"
+		}
+		foot = []string{sAccent.Render(fit(label, inner)), m.input.View()}
 	case modeConfirm:
-		foot = []string{lipgloss.NewStyle().Foreground(cWarn).Render(fit("Close it?  y done · c canceled · n denied", inner))}
+		prompt := short(m.panelNeedID) + " is no longer open · any key cancels"
+		if n, ok := m.selectedNeed(); ok {
+			prompt = "Close " + short(n.ID) + "?  y done · c canceled · n denied"
+		}
+		foot = []string{lipgloss.NewStyle().Foreground(cWarn).Render(fit(prompt, inner))}
 	case modeOpen:
-		foot = append(foot, sAccent.Render("Open in…"))
-		for i, it := range m.openItems {
+		slots := max(1, h-2-6)
+		start := max(0, min(m.openSel-slots+1, len(m.openItems)-slots))
+		end := min(len(m.openItems), start+slots)
+		heading := "Open in…"
+		if len(m.openItems) > slots {
+			heading = fmt.Sprintf("Open in… (%d–%d of %d)", start+1, end, len(m.openItems))
+		}
+		foot = append(foot, sAccent.Render(fit(heading, inner)))
+		for i := start; i < end; i++ {
+			it := m.openItems[i]
 			l := fmt.Sprintf("%d  %s", i+1, it.label)
 			if i == m.openSel {
 				foot = append(foot, sSel.Render(fit("› "+l, inner)))
@@ -69,6 +90,7 @@ func (m model) panelView(w, h int) string {
 	if len(foot) > 0 {
 		bodyH--
 	}
+	bodyH = max(1, bodyH)
 	lines := strings.Split(strings.Join(b, "\n"), "\n")
 	if len(lines) > bodyH {
 		lines = append(lines[:bodyH-1], sDim.Render("…"))

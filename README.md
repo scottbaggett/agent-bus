@@ -6,7 +6,7 @@
 
 **A file-backed handoff bus that lets your coding agents coordinate—without you typing a single bus command.**
 
-Run Claude Code, OpenCode, Codex Desktop, and Grok Bot in parallel on the same repo. Tell them what to do in plain English. They wake each other, hand work back and forth, claim files, and come to you only when a decision is genuinely yours to make.
+Run Claude Code, OpenCode, Codex Desktop, Antigravity, Pi and Grok Bot in parallel on the same repo. Tell them what to do in plain English. They wake each other, hand work back and forth, claim files, and come to you only when a decision is genuinely yours to make.
 
 No daemon, no server. A `jq`-powered CLI and an append-only ledger under `~/.agents/bus/`.
 
@@ -86,6 +86,7 @@ sequenceDiagram
 | Codex Desktop / CLI | reads on startup prompt | yes (queue, ~10 s) | trust the 4 hooks in `/hooks` |
 | Grok Bot | webhook delivery | yes (HTTP POST) | `agent-bus grok register` |
 | Antigravity (desktop app, IDE, `agy`) | yes, at session start and before model calls | yes (waker sidecar, ~20 s) | nothing: the plugin starts with the next conversation |
+| Pi | yes, at session start and before each run | yes (extension, ~5 s) | nothing: new sessions load it (`/reload` an open one) |
 | Plain shell | no (pull only) | no | none |
 
 Full caveats per host: [docs/hosts.md](docs/hosts.md).
@@ -305,7 +306,7 @@ agent-bus hooks                 # re-wire agents after installing a new one
 agent-bus uninstall             # removes hooks, skills, and the install; bus history stays
 ```
 
-After upgrading, run `agent-bus hooks` again (or `--opencode` / `--antigravity`) if you use OpenCode or Antigravity; each keeps its own copy of the agent-bus plugin.
+After upgrading, run `agent-bus hooks` again (or `--opencode` / `--antigravity` / `--pi`) if you use OpenCode, Antigravity or Pi; each keeps its own copy of the agent-bus plugin.
 
 ---
 

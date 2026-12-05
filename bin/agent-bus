@@ -185,6 +185,9 @@ resolve_identity() {
     elif [ -n "${CODEX_THREAD_ID:-}" ]; then TOOL=codex
     # Antigravity hands every command its agent runs the conversation's id.
     elif [ -n "${ANTIGRAVITY_CONVERSATION_ID:-}" ]; then TOOL=antigravity
+    # Pi marks its process (AI_AGENT, PI_CODING_AGENT) and hands its bash tool
+    # the session id (PI_SESSION_ID).
+    elif [ -n "${PI_SESSION_ID:-}" ] || [ "${AI_AGENT:-}" = pi ] || [ "${PI_CODING_AGENT:-}" = true ]; then TOOL=pi
     else TOOL=$(ancestor_tool); fi
   fi
   TOP=$(git rev-parse --show-toplevel 2>/dev/null || true)
@@ -219,6 +222,9 @@ resolve_identity() {
     # it (in its hooks, and in its own reads from any folder).
     antigravity) SESSION="${AGENT_BUS_SESSION:-${ANTIGRAVITY_CONVERSATION_ID:-local}}" ;;
     claude) SESSION="${AGENT_BUS_SESSION:-${CLAUDE_CODE_SESSION_ID:-local}}" ;;
+    # One Pi session is one seat: its extension's hooks and its bash tool's
+    # commands both carry the session id.
+    pi) SESSION="${AGENT_BUS_SESSION:-${PI_SESSION_ID:-local}}" ;;
     *) SESSION="${AGENT_BUS_SESSION:-local}" ;;
   esac
   SCOPE="$TOOL/$WT"
@@ -1392,6 +1398,7 @@ host_flags() {
   { [ -d "$HOME/.config/opencode" ] || command -v opencode >/dev/null 2>&1; } && f="$f --opencode"
   { [ -d "${CODEX_HOME:-$HOME/.codex}" ] && command -v python3 >/dev/null 2>&1; } && f="$f --codex"
   { [ -d "${AGENT_BUS_ANTIGRAVITY_DIR:-$HOME/.gemini/config}" ] || [ -d /Applications/Antigravity.app ] || command -v agy >/dev/null 2>&1; } && f="$f --antigravity"
+  { [ -d "${PI_CODING_AGENT_DIR:-$HOME/.pi/agent}" ] || command -v pi >/dev/null 2>&1; } && f="$f --pi"
   printf '%s' "$f"
 }
 
@@ -1399,7 +1406,7 @@ host_flags() {
 # No host flags: every agent found here.
 cmd_hooks() {
   local a hosts=0
-  for a in "$@"; do case "$a" in --claude|--opencode|--codex) hosts=1 ;; esac; done
+  for a in "$@"; do case "$a" in --claude|--opencode|--codex|--antigravity|--pi) hosts=1 ;; esac; done
   # shellcheck disable=SC2046
   if ((hosts)); then "$(self_root)/install-hooks.sh" "$@"
   else "$(self_root)/install-hooks.sh" "$@" $(host_flags); fi
@@ -1432,11 +1439,11 @@ cmd_uninstall() {
       && mv "$HOME/.ssh/authorized_keys.agent-bus.tmp" "$HOME/.ssh/authorized_keys"
   fi
   if is_brew; then
-    "$root/install-hooks.sh" --uninstall --claude --opencode --codex || true
+    "$root/install-hooks.sh" --uninstall --claude --opencode --codex --antigravity --pi || true
     printf 'hooks removed; finish with: brew uninstall agent-bus\n'; return 0
   fi
   if [ -e "$root/.git" ]; then
-    "$root/install-hooks.sh" --uninstall --claude --opencode --codex || true
+    "$root/install-hooks.sh" --uninstall --claude --opencode --codex --antigravity --pi || true
     printf 'hooks removed; this CLI is a checkout (%s) — remove its link from your PATH yourself\n' "$root"
     return 0
   fi
@@ -1990,6 +1997,14 @@ deliver() { # rec src resume
           printf 'delivery: %s — its plugin picks this up if the session is open; if it has exited, post --resume restarts it\n' "$addr"
         fi ;;
       codex|grok) ;;  # reported by their own transports below
+      pi)
+        # The extension polls the ledger while the session is idle and starts
+        # a turn itself (pi.sendMessage with triggerTurn).
+        if [ "$(pid_state "$(jq -r '.pid // ""' <<<"$row")")" = no ]; then
+          printf 'delivery: %s — not running; it sees this when the session is resumed (%s)\n' "$addr" "$(resume_hint "$row")"
+        else
+          printf 'delivery: %s — its Pi extension picks this up within seconds when idle, or before its next model call\n' "$addr"
+        fi ;;
       antigravity)
         # No hooks: the only wake is a line typed into its Herdr terminal,
         # under the watch's rules (a live, idle agent of its own kind; never a
@@ -2969,7 +2984,7 @@ hc_terminals() {
 # its worktree (none when two share it).
 seat_terminal() { # seat-row terminals
   jq -r --argjson terms "$2" '. as $row
-    | ({claude: "claude-code", opencode: "opencode", codex: "codex", antigravity: "antigravity"}[$row.tool // ""] // "") as $agent
+    | ({claude: "claude-code", opencode: "opencode", codex: "codex", antigravity: "antigravity", pi: "pi"}[$row.tool // ""] // "") as $agent
     | if $agent == "" then empty
       elif $row.tool == "opencode" then
         [$terms | to_entries[] | select(.value.agent == "opencode" and .value.state == "live"
@@ -3014,7 +3029,7 @@ watch_wake() { # seat-row id state item-row terminals
     # Only type into a live agent. A terminal whose agent exited is a shell,
     # where the text would run as a command.
     if [ "$(jq -r '.state // ""' <<<"$info")" = live ] \
-       && in_list "$(jq -r '.agent // ""' <<<"$info")" 'claude-code opencode codex antigravity'; then
+       && in_list "$(jq -r '.agent // ""' <<<"$info")" 'claude-code opencode codex antigravity pi'; then
       case "$(jq -r '.status // ""' <<<"$info")" in
         working) printf busy; return 0 ;;
         idle|done) "$HC_BIN" send "$t" "$text" >/dev/null 2>&1 && { printf herdr; return 0; } ;;
@@ -3540,6 +3555,7 @@ resume_hint() { # seat-row
     claude) printf 'cd %s && claude --resume %s' "$cwd" "$sess" ;;
     codex) printf 'cd %s && codex resume %s' "$cwd" "$sess" ;;
     antigravity) printf 'cd %s && agy --continue' "$cwd" ;;
+    pi) printf 'cd %s && pi --session %s' "$cwd" "$sess" ;;
   esac
 }
 
@@ -3623,7 +3639,7 @@ watch_retire() { # mode
     cmd_post --to "$target" --state fyi --subject "watch: retired $addr" \
       -m "Retired $addr: $done_why, idle $(( (now - act_at) / 60 ))m, worktree clean and pushed. Ended terminal $t${stacks:+ and took down ${stacks% }}.${left:+ Left running (not in watch.retire_stacks; take them down yourself if they are done): ${left% }.} The session is kept; resume with: $hint" >/dev/null 2>&1 || true
   done < <(jq -c --arg rid "$REPO_ID" --argjson pms "$(retire_never)" --argjson ex "$(printf '%s' "$exempt" | jq -Rc 'split(" ") | map(select(length > 0))')" '
-    .[] | select(.repo_id == $rid and .live and ((.tool // "") | IN("claude", "opencode", "codex", "antigravity")))
+    .[] | select(.repo_id == $rid and .live and ((.tool // "") | IN("claude", "opencode", "codex", "antigravity", "pi")))
     # Never a main checkout: builders work in ticket worktrees; PMs and the
     # lead sit in main.
     | select((.wt // "") != "main")
@@ -4221,7 +4237,7 @@ snapshot_json() {
          epoch: ((.epoch // 0) | tonumber? // 0), last_hook: ((.last_hook // 0) | tonumber? // 0),
          scope: ((.tool // "") + "/" + (.wt // "")),
          wakeable: (((.socket // "") != "") or ((.codex_queue // "") != "")
-                    or ((.grok_webhook // "") != "") or .tool == "opencode")}]
+                    or ((.grok_webhook // "") != "") or .tool == "opencode" or .tool == "pi")}]
       | sort_by(-.epoch)')
   # Each live seat's read cursor and wake count, for NOT PICKED UP and spent budgets.
   seats=$(jq -c '.[]' <<<"$seats" | while IFS= read -r row; do
@@ -4664,6 +4680,11 @@ cmd_doctor() {
   if [ ! -f "$op" ]; then printf '  opencode  not installed — agent-bus hooks --opencode\n'
   elif [ -f "$src" ] && ! cmp -s "$src" "$op"; then printf '  opencode  STALE — installed plugin differs from this checkout; re-run agent-bus hooks --opencode\n'
   else printf '  opencode  ok (plugin)\n'; fi
+  local pe="${AGENT_BUS_PI_EXTENSION:-${PI_CODING_AGENT_DIR:-$HOME/.pi/agent}/extensions/agent-bus/index.ts}"
+  local psrc; psrc="$(self_root)/plugins/agent-bus-pi/index.ts"
+  if [ ! -f "$pe" ]; then printf '  pi        not installed — agent-bus hooks --pi\n'
+  elif [ -f "$psrc" ] && ! cmp -s "$psrc" "$pe"; then printf '  pi        STALE — installed extension differs from this checkout; re-run agent-bus hooks --pi\n'
+  else printf '  pi        ok (extension)\n'; fi
   local ch="${AGENT_BUS_CODEX_SETTINGS:-${CODEX_HOME:-$HOME/.codex}/hooks.json}"
   if jq -e '[.hooks // {} | .. | .command? // empty | select(contains("# agent-bus-codex-managed"))] | length > 0' \
     "$ch" >/dev/null 2>&1; then
@@ -4705,6 +4726,7 @@ cmd_doctor() {
      | "  \(.addr)  \(if (.last_hook // 0) > 0 then "hooks firing" else "no hook seen (cli only)" end)\(
          if (.socket // "") != "" then ", wakeable by socket"
          elif .tool == "opencode" then ", wakeable by plugin"
+         elif .tool == "pi" then ", wakeable by extension"
          elif (.codex_queue // "") != "" then ", Codex queue enabled"
          elif .tool == "codex" then ", pull-only (agent-bus codex enable)"
          elif .tool == "grok" then ", webhook delivery\(if (.grok_secret_env // "") != "" then " (secret: $\(.grok_secret_env))" else "" end)"
@@ -4900,7 +4922,7 @@ agent-bus — handoff bus for coding agents sharing repos and worktrees.
   version                     version, and where this CLI runs from
   update [--version <tag>]    install the latest (or a given) release
   uninstall                   remove hooks, skills and the install (not the bus)
-  hooks [--claude|--opencode|--codex] [--uninstall]
+  hooks [--claude|--opencode|--codex|--antigravity|--pi] [--uninstall]
                               (re)wire agents on this machine to this CLI
   codex enable|disable|status control or inspect this chat's queue delivery
                               enable requires python3 and a queue-capable Codex

@@ -924,6 +924,51 @@ else
   printf 'skip push tests (python3/nc missing)\n'
 fi
 
+# --- pi: extension ---
+# The real extension, driven by a stand-in for Pi's ExtensionAPI (no model).
+if command -v node >/dev/null 2>&1 && node -e 'process.exit(+process.versions.node.split(".")[0] >= 23 ? 0 : 1)'; then
+  PIX="$ROOT/plugins/agent-bus-pi/index.ts"
+  pidrive() { AGENT_BUS_BIN="$BIN" AGENT_BUS_PI_POLL_MS=200 AGENT_BUS_PI_POLL_MIN=0 AGENT_BUS_WT=wpi \
+    node "$ROOT/test/pi-extension.driver.mjs" "$PIX" "$1" "$ROOT" 2>/dev/null; }
+  PIS=$(AGENT_BUS_TOOL=pi AGENT_BUS_SESSION=pi-sess-1 AGENT_BUS_WT=wpi "$BIN" whoami | awk '/^seat/{print $2}')
+  # Commands the agent runs in Pi's bash tool: AI_AGENT=pi and PI_SESSION_ID, no pins.
+  sh_seat=$(env -u AGENT_BUS_TOOL -u AGENT_BUS_SESSION AI_AGENT=pi PI_CODING_AGENT=true PI_SESSION_ID=pi-sess-1 AGENT_BUS_WT=wpi "$BIN" whoami | awk '/^seat/{print $2}')
+  assert_eq "a command run in Pi's bash tool is its session's seat" "$PIS" "$sh_seat"
+  assert_eq "found by AI_AGENT alone too" "pi/wpi" "$(env -u AGENT_BUS_TOOL -u AGENT_BUS_SESSION AI_AGENT=pi AGENT_BUS_WT=wpi "$BIN" whoami | awk '/^seat/{print $2}')"
+  topi() { printf 'sh AGENT_BUS_SESSION=o3 AGENT_BUS_TOOL=claude AGENT_BUS_WT=wx %q post --to %q %s\n' "$BIN" "$PIS" "$1"; }
+  out=$( { echo start; topi "--state question -m '# hello pi'"; echo before; echo settled
+           topi "--state handoff -m '# while idle'"; echo "wait 1200"; echo before-wake; echo settled; echo "shutdown reload"; } | pidrive pi-sess-1)
+  assert_has "session start puts the digest in the session without a turn" '"customType":"agent-bus","content":"agent-bus: tell your user' "$out"
+  assert_has "a run starts with the packets that arrived" '"returned":{"message":{"customType":"agent-bus"' "$out"
+  assert_has "carrying the packet" "hello pi" "$(grep returned <<<"$out")"
+  assert_has "an idle session is woken with a turn" '"customType":"agent-bus-wake"' "$out"
+  assert_has "by triggerTurn" '"opts":{"triggerTurn":true}' "$(grep agent-bus-wake <<<"$out")"
+  assert_has "carrying the work" "while idle" "$(grep agent-bus-wake <<<"$out")"
+  assert_eq "a run the wake started reads no second digest" 1 "$(grep -c returned <<<"$out")"
+  assert_eq "the extension's seat is the session's seat" "$PIS" \
+    "$(jq -Rr 'fromjson? // empty | select(.kind == "msg" and .subject == "while idle") | .to' "$BUS_HOME/ledger.jsonl")"
+  assert_has "the hook calls are recorded as hooks" "hooks firing" "$(AGENT_BUS_TOOL=pi AGENT_BUS_SESSION=pi-sess-1 AGENT_BUS_WT=wpi AGENT_BUS_PID=$$ "$BIN" doctor 2>&1 | grep "$PIS")"
+  # A turn the person cancelled (Esc) is not continued; the next turn end is.
+  out=$( { echo start; topi "--state question -m '# after esc'"; echo settled-aborted; echo busy; echo "wait 600"; echo settled; echo "shutdown reload"; } | pidrive pi-sess-1)
+  assert_eq "an aborted turn and a busy session get no wake" 1 "$(grep -c agent-bus-wake <<<"$out")"
+  assert_has "the turn end after that does" "after esc" "$(grep agent-bus-wake <<<"$out")"
+  # Reload keeps the seat; quitting stands it down.
+  AGENT_BUS_TOOL=pi AGENT_BUS_SESSION=pi-sess-2 AGENT_BUS_WT=wpi "$BIN" claim src/pi.ts >/dev/null
+  printf 'start\nshutdown reload\n' | pidrive pi-sess-2 >/dev/null
+  assert_has "a reload keeps the session's claims" "src/pi.ts" "$(AGENT_BUS_TOOL=pi AGENT_BUS_SESSION=pi-sess-2 AGENT_BUS_WT=wpi "$BIN" claims 2>&1)"
+  printf 'start\nshutdown quit\n' | pidrive pi-sess-2 >/dev/null
+  assert_lacks "quitting releases them" "src/pi.ts" "$(AGENT_BUS_TOOL=pi AGENT_BUS_SESSION=pi-sess-2 AGENT_BUS_WT=wpi "$BIN" claims 2>&1)"
+  # What a post says about a Pi seat.
+  AGENT_BUS_TOOL=pi AGENT_BUS_SESSION=pi-sess-3 AGENT_BUS_WT=wpi3 AGENT_BUS_PID=$$ "$BIN" who >/dev/null
+  out=$(AGENT_BUS_NO_PUSH=0 seat o3 claude wx post --to "$(AGENT_BUS_TOOL=pi AGENT_BUS_SESSION=pi-sess-3 AGENT_BUS_WT=wpi3 "$BIN" whoami | awk '/^seat/{print $2}')" -m '# hi')
+  assert_has "post says the Pi extension picks it up" "its Pi extension picks this up" "$out"
+  AGENT_BUS_TOOL=pi AGENT_BUS_SESSION=pi-sess-4 AGENT_BUS_WT=wpi4 AGENT_BUS_PID=999999 "$BIN" who >/dev/null
+  out=$(AGENT_BUS_NO_PUSH=0 seat o3 claude wx post --to "$(AGENT_BUS_TOOL=pi AGENT_BUS_SESSION=pi-sess-4 AGENT_BUS_WT=wpi4 "$BIN" whoami | awk '/^seat/{print $2}')" -m '# gone')
+  assert_has "and how to resume a stopped one" "pi --session pi-sess-4" "$out"
+else
+  printf 'skip pi extension tests (node 23+ missing)\n'
+fi
+
 # --- grok: webhook delivery ---
 # Helper: invoke agent-bus as a generic shell (registration caller)
 greg() { AGENT_BUS_TOOL=shell AGENT_BUS_WT=tester AGENT_BUS_SESSION=grtest "$BIN" "$@"; }

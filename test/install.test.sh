@@ -89,6 +89,21 @@ out=$(HOME="$H2" PATH="$T/fakebin:$PATH" AGENT_BUS_DOWNLOAD_URL="file://$T/9.9.1
   && ok "installs before claude has ever run" || bad "installs before claude has ever run" "$out"
 assert_eq "creates claude settings with hooks" 6 "$(jq '[.hooks[][].hooks[].command] | length' "$H2/.claude/settings.json" 2>/dev/null || echo 0)"
 
+# Pi: found by ~/.pi/agent; gets the extension and the skill.
+mkdir -p "$HOME/.pi/agent"
+out=$("$ROOT/bin/agent-bus" hooks 2>&1)
+assert_has "agent-bus hooks wires Pi when it is here" "pi:       installed" "$out"
+PX="$HOME/.pi/agent/extensions/agent-bus"
+assert_eq "the extension is a copy of this checkout's" yes "$(cmp -s "$ROOT/plugins/agent-bus-pi/index.ts" "$PX/index.ts" && echo yes)"
+assert_eq "its package.json names it for Pi" "./index.ts" "$(jq -r '.pi.extensions[0]' "$PX/package.json")"
+assert_eq "Pi gets the /agent-bus skill" "$SHARE/current/skills/agent-bus" "$(readlink "$HOME/.pi/agent/skills/agent-bus")"
+assert_has "doctor sees it" "pi        ok (extension)" "$("$ROOT/bin/agent-bus" doctor 2>&1)"
+echo '// old' >"$PX/index.ts"
+assert_has "and says when it is stale" "pi        STALE" "$("$ROOT/bin/agent-bus" doctor 2>&1)"
+"$ROOT/install-hooks.sh" --uninstall --pi >/dev/null
+assert_eq "uninstall removes the extension and skill" "no no" "$([ -e "$PX" ] && echo yes || echo no) $([ -e "$HOME/.pi/agent/skills/agent-bus" ] && echo yes || echo no)"
+rm -rf "$HOME/.pi"
+
 # Homebrew: the keg path changes every upgrade; hooks must use opt/.
 B="$(cd "$T" && pwd -P)/brew"
 mkdir -p "$B/Cellar/agent-bus/1.0" "$B/bin" "$B/opt"

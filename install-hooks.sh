@@ -5,7 +5,7 @@
 # and is stripped before re-adding. Each config is backed up once, next to
 # itself, before the first write.
 #
-# Usage: install-hooks.sh [--claude] [--opencode] [--codex] [--antigravity] [--uninstall] [--remove-legacy]
+# Usage: install-hooks.sh [--claude] [--opencode] [--codex] [--antigravity] [--pi] [--uninstall] [--remove-legacy]
 #   Each host also gets the /agent-bus skill (linked from skills/agent-bus).
 #   default: --claude --opencode
 #   --remove-legacy strips hooks a v1 install left in Codex and Cursor configs.
@@ -35,20 +35,22 @@ OPENCODE_DIR="$HOME/.config/opencode"
 PLUGIN_SRC="$ROOT/plugins/agent-bus"
 CODEX_SETTINGS="${AGENT_BUS_CODEX_SETTINGS:-${CODEX_HOME:-$HOME/.codex}/hooks.json}"
 ANTIGRAVITY_DIR="${AGENT_BUS_ANTIGRAVITY_DIR:-$HOME/.gemini/config}"
+PI_DIR="${PI_CODING_AGENT_DIR:-$HOME/.pi/agent}"
 
-do_claude=0 do_opencode=0 do_codex=0 do_antigravity=0 uninstall=0 legacy=0
+do_claude=0 do_opencode=0 do_codex=0 do_antigravity=0 do_pi=0 uninstall=0 legacy=0
 for a in "$@"; do
   case "$a" in
     --claude) do_claude=1 ;;
     --opencode) do_opencode=1 ;;
     --codex) do_codex=1 ;;
     --antigravity) do_antigravity=1 ;;
+    --pi) do_pi=1 ;;
     --uninstall) uninstall=1 ;;
     --remove-legacy) legacy=1 ;;
     *) echo "unknown flag: $a" >&2; exit 1 ;;
   esac
 done
-((do_claude || do_opencode || do_codex || do_antigravity || legacy)) || { do_claude=1; do_opencode=1; }
+((do_claude || do_opencode || do_codex || do_antigravity || do_pi || legacy)) || { do_claude=1; do_opencode=1; }
 
 # Configs are often symlinks into a dotfiles repo; write through the link.
 real() { [ -L "$1" ] && python3 -c 'import os,sys;print(os.path.realpath(sys.argv[1]))' "$1" || printf '%s' "$1"; }
@@ -203,11 +205,23 @@ install_antigravity() {
   echo "antigravity: installed ($dest) — new conversations pick it up"
 }
 
+# Pi loads ~/.pi/agent/extensions/<name>/ by its package.json, and skills from
+# ~/.pi/agent/skills/. Copied as a snapshot: re-run after upgrading agent-bus.
+install_pi() {
+  local dest="$PI_DIR/extensions/agent-bus"
+  rm -rf "$dest"
+  if ((uninstall)); then echo "pi:       removed ($dest)"; return 0; fi
+  mkdir -p "$dest"
+  cp "$ROOT/plugins/agent-bus-pi/index.ts" "$ROOT/plugins/agent-bus-pi/package.json" "$dest/"
+  echo "pi:       installed ($dest) — new sessions load it; /reload in a running one"
+}
+
 install_skills() {
   local dirs=''
   ((do_claude)) && dirs="$CLAUDE_DIR/skills"
   ((do_opencode)) && [ "$dirs" != "$HOME/.claude/skills" ] && dirs="$dirs $HOME/.claude/skills"
   ((do_codex)) && dirs="$dirs ${CODEX_HOME:-$HOME/.codex}/skills"
+  ((do_pi)) && dirs="$dirs $PI_DIR/skills"
   local d
   for d in $dirs; do link_skill "$d" agent-bus; link_skill "$d" handoff; done
 }
@@ -216,6 +230,7 @@ install_skills() {
 ((do_opencode)) && install_opencode
 ((do_codex)) && install_codex
 ((do_antigravity)) && install_antigravity
+((do_pi)) && install_pi
 install_skills
 ((legacy)) && remove_legacy
 exit 0

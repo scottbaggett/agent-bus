@@ -609,6 +609,10 @@ def lane_of: (.lane // "") as $l
 # lane_of. Needs JQ_LANE.
 JQ_CLOSE='
 def sup: .state as $s | ["needs-review","blocked","handoff","question"] | index($s) != null;
+def norm_subj: (. // "" | tostring | ascii_downcase | gsub("[0-9]+"; "#"));
+def updates($L): reduce ($L[] | select(.kind == "update")) as $u ({}; .[$u.msg] = $u);
+def apply_update($u): ($u[.id] // null) as $x
+  | if $x then . + {epoch: $x.epoch, ts: $x.ts, subject: ($x.subject // .subject), state: ($x.state // .state)} else . end;
 def file_map($L): reduce ($L[] | select(.kind == "file")) as $f ({}; .[$f.msg] = $f.lane);
 def file_pos($L): reduce (range(0; $L | length) | select($L[.].kind == "file")) as $i ({}; .[$L[$i].msg] = $i);
 def item_lane($fm): $fm[.id] // lane_of;
@@ -623,7 +627,7 @@ def lane_rows($L): reduce ($L | to_entries[] | select(.value.kind == "lane")) as
       + (if $r.title then {title: $r.title} else {} end)
       + (if ($r | has("parent")) then {parent: $r.parent} else {} end)
       | if ($r.close_before // 0) > 0 then .sweeps += [{before: $r.close_before, pos: $e.key}] else . end));
-def closed($L): file_pos($L) as $fp | lane_rows($L) as $lr
+def closed($L): file_pos($L) as $fp | lane_rows($L) as $lr | updates($L) as $u
   | reduce ($L[] | if .kind == "resolve" then .msg
                    elif .kind == "msg" and (.close // null) != null then .re
                    else empty end) as $i ({}; .[$i] = true)
@@ -635,7 +639,7 @@ def closed($L): file_pos($L) as $fp | lane_rows($L) as $lr
                       else {ln: ($m | lane_of), pos: $pos} end),
                      (($m.to // "") | select(startswith("@")) | {ln: .[1:], pos: $pos})]
                     | any(.[]; . as $x | ($lr[($m.repo_id // "") + ":" + $x.ln].sweeps // [])
-                          | any(.[]; .pos > $x.pos and ($m.epoch // 0) <= .before)))
+                          | any(.[]; .pos > $x.pos and ($u[$m.id].epoch // $m.epoch // 0) <= .before)))
            | $m.id) as $i (.; .[$i] = true) end;
 '
 
@@ -734,6 +738,24 @@ mark_read() {
   fi
 }
 reset_wake() { state_update '.wakes = 0'; }
+# Make an updated packet unread again for every seat that has read it.
+unmark_read() { # id
+  local id="$1" f
+  for f in "$BUS"/state/*.json; do
+    [ -f "$f" ] || continue
+    case "$(basename "$f")" in watch.json|merged.json|peer.*|antigravity-woken.json) continue ;; esac
+    grep -qF "\"$id\"" "$f" 2>/dev/null || continue
+    bus_lock "$f" 5
+    if jq -c --arg id "$id" '
+      (if .read then .read |= map(select(. != $id)) else . end)
+      | (if .claude_notices then del(.claude_notices[$id]) else . end)' "$f" >"$f.tmp" 2>/dev/null; then
+      mv "$f.tmp" "$f"
+    else
+      rm -f "$f.tmp"
+    fi
+    bus_unlock "$f"
+  done
+}
 
 # ------------------------------------------------------------------ select
 
@@ -765,9 +787,10 @@ select_packets() {
   local mode="$1" cut=$(( $(now_epoch) - LOOKBACK_DAYS * 86400 )) sib
   sib=$(session_seats)
   lq '
-    closed($L) as $c
+    closed($L) as $c | updates($L) as $u
     | ($read | map({(.): true}) | add // {}) as $r
-    | $L[] | select(.kind == "msg" and (.epoch // 0) >= $cut)
+    | $L[] | select(.kind == "msg") | apply_update($u)
+    | select((.epoch // 0) >= $cut)
     | ((.to // "") as $t | $sib | index($t) != null) as $sibling
     | (owns($me) or $sibling) as $own
     | select((authored($me) | not) and ($own or gets($me)) and ($c[.id] | not))
@@ -796,9 +819,10 @@ open_items() {
       [ -f "$f" ] && jq -c --arg a "$a" '{($a): (.read // [])}' "$f" 2>/dev/null
     done | jq -sc 'add // {}')
   lq '
-    closed($L) as $c | file_map($L) as $fm
-    | [$L[] | select(.kind == "msg" and sup and same_repo($me) and ($c[.id] | not)
+    closed($L) as $c | file_map($L) as $fm | updates($L) as $u
+    | [$L[] | select(.kind == "msg" and same_repo($me) and ($c[.id] | not)
                      and ((.probe // false) | not))
+      | apply_update($u) | select(sup)
       | .id as $id
       | . + {lane: item_lane($fm)}
       | select($lane == "" or (lanes_of | index($lane)))
@@ -1716,7 +1740,7 @@ cmd_who() {
 }
 
 # One field of a stored packet, or empty.
-item_field() { lq '[$L[] | select(.kind == "msg" and .id == $id)][0][$f] // empty | tostring' --arg id "$1" --arg f "$2"; }
+item_field() { lq 'updates($L) as $u | [$L[] | select(.kind == "msg" and .id == $id)][0] | if . then apply_update($u)[$f] // empty | tostring else empty end' --arg id "$1" --arg f "$2"; }
 
 # Whether `to` is a broadcast (@here, @repo, @all, @<lane>) that no PM covers:
 # no repo PM, and no PM for the target lane or the sender's lane.
@@ -1751,13 +1775,14 @@ unowned_hint() { # state to
 cmd_post() {
   local to='' state='fyi' subject='' body='' bodyfile='' touched='[]' re='' close=''
   local resume="${AGENT_BUS_RESUME:-0}"
-  local review_arg='' review_of='' review='' new_thread=0 fold='' proof_arg=''
+  local review_arg='' review_of='' review='' new_thread=0 new_item=0 fold='' proof_arg=''
 
   while [ $# -gt 0 ]; do
     # Compatibility with existing callers; Claude-to-Claude posts are allowed.
     if [ "$1" = --allow-claude ]; then shift; continue; fi
     if [ "$1" = --resume ]; then resume=1; shift; continue; fi
     if [ "$1" = --new-thread ]; then new_thread=1; shift; continue; fi
+    if [ "$1" = --new ]; then new_item=1; shift; continue; fi
     [ $# -ge 2 ] || die "post: $1 needs a value"
     case "$1" in
       --to) to="$2" ;;
@@ -1816,25 +1841,6 @@ cmd_post() {
       fi
     fi ;;
   esac
-  # thread_reports: a worker's report rides on the assignment it answers, and
-  # a second post right behind an unread first one folds into it instead of
-  # waking the recipient twice.
-  if [ -z "$re" ] && [ -z "$close" ] && ((!new_thread)) && [ "$TOOL" != watch ] \
-     && [ "$(policy_get thread_reports)" = on ]; then
-    local recent assigned
-    case "$to" in */*.*)
-      recent=$(lq 'closed($L) as $c | [$L[] | select(.kind == "msg" and .from == $me.addr and .to == $to and .state == $state
-                    and (.epoch // 0) >= $now - 120 and ($c[.id] | not) and (.id as $i | $read | index($i) | not))] | last | .id // empty' \
-        --arg to "$to" --arg state "$state" --argjson now "$(now_epoch)" \
-        --argjson read "$(jq -c '.read // []' "$BUS/state/$(slugify "$to").json" 2>/dev/null || echo '[]')")
-      [ -n "$recent" ] && { re="$recent"; fold="$recent"; } ;;
-    esac
-    if [ -z "$re" ]; then
-      assigned=$(lq 'closed($L) as $c | [$L[] | select(.kind == "msg" and sup and (.to == $me.addr or .to == $me.scope)
-                      and .from == $to and ($c[.id] | not)) | .id] | if length == 1 then .[0] else empty end' --arg to "$to")
-      [ -n "$assigned" ] && { re="$assigned"; printf 'threaded on %s, your open assignment from %s (--new-thread to start fresh)\n' "$re" "$to"; }
-    fi
-  fi
   # A work item must have an owner. Sent to a broadcast that no PM covers, it
   # would have none: policy decides whether to refuse it or give it to the lead.
   local assign=''
@@ -1902,10 +1908,57 @@ cmd_post() {
   [ -n "$subject" ] || subject=$(printf '%s' "$body" | sed -n '1{s/^#\{1,\} *//;s/\r$//;p;}' | cut -c1-120)
   subject=$(printf '%s' "$subject" | tr '\r\n' '  ')
 
+  # One alert, updated in place: a non-reply work item or fyi from the same
+  # seat with the same normalized subject to the same recipient updates the
+  # open item instead of piling up duplicates. Opt out with --new.
+  local rec='' dup=''
+  if [ -z "$re" ] && [ -z "$close" ] && ((!new_item)) && in_list "$state" 'needs-review blocked handoff question fyi'; then
+    local ns; ns=$(jq -nr --arg s "${subject:0:200}" "$JQ_CLOSE"'$s | norm_subj')
+    if [ -n "$ns" ]; then
+      dup=$(lq 'closed($L) as $c | updates($L) as $u
+        | [$L[] | select(.kind == "msg" and .from == $me.addr and .to == $to
+                         and (.re // null) == null and same_repo($me) and ($c[.id] | not))
+           | apply_update($u)
+           | select((.subject | norm_subj) == $ns)] | last // empty' --arg to "$to" --arg ns "$ns")
+    fi
+  fi
+  if [ -n "$dup" ]; then
+    local dup_id ts now_e
+    dup_id=$(jq -r .id <<<"$dup")
+    ts=$(date -u +%Y-%m-%dT%H:%M:%SZ); now_e=$(now_epoch)
+    printf '%s\n' "$body" >"$BUS/msg/$dup_id.md.tmp" && mv "$BUS/msg/$dup_id.md.tmp" "$BUS/msg/$dup_id.md"
+    ledger_append "$(jq -nc --arg msg "$dup_id" --arg by "$ADDR" --arg ts "$ts" --argjson epoch "$now_e" \
+      --arg subject "${subject:0:200}" --arg state "$state" \
+      '{kind:"update",msg:$msg,by:$by,ts:$ts,epoch:$epoch,subject:$subject,state:$state}')"
+    unmark_read "$dup_id"
+    rec=$(jq -c --arg ts "$ts" --argjson epoch "$now_e" --arg subject "${subject:0:200}" --arg state "$state" \
+      '. + {ts:$ts,epoch:$epoch,subject:$subject,state:$state}' <<<"$dup")
+    printf 'updated %s\n' "$dup_id"
+  else
+  # thread_reports: a worker's report rides on the assignment it answers, and
+  # a second post right behind an unread first one folds into it instead of
+  # waking the recipient twice.
+  if [ -z "$re" ] && [ -z "$close" ] && ((!new_thread)) && [ "$TOOL" != watch ] \
+     && [ "$(policy_get thread_reports)" = on ]; then
+    local recent assigned
+    case "$to" in */*.*)
+      recent=$(lq 'closed($L) as $c | [$L[] | select(.kind == "msg" and .from == $me.addr and .to == $to and .state == $state
+                    and (.epoch // 0) >= $now - 120 and ($c[.id] | not) and (.id as $i | $read | index($i) | not))] | last | .id // empty' \
+        --arg to "$to" --arg state "$state" --argjson now "$(now_epoch)" \
+        --argjson read "$(jq -c '.read // []' "$BUS/state/$(slugify "$to").json" 2>/dev/null || echo '[]')")
+      [ -n "$recent" ] && { re="$recent"; fold="$recent"; } ;;
+    esac
+    if [ -z "$re" ]; then
+      assigned=$(lq 'closed($L) as $c | [$L[] | select(.kind == "msg" and sup and (.to == $me.addr or .to == $me.scope)
+                      and .from == $to and ($c[.id] | not)) | .id] | if length == 1 then .[0] else empty end' --arg to "$to")
+      [ -n "$assigned" ] && { re="$assigned"; printf 'threaded on %s, your open assignment from %s (--new-thread to start fresh)\n' "$re" "$to"; }
+    fi
+  fi
+
   # A lane taken from a ticket key also travels as an external reference.
   local ref=''
   if [ "$LANE_SRC" = branch ] || [ "$LANE_SRC" = worktree ]; then ref=$(printf '%s' "$LANE" | tr a-z A-Z); fi
-  local id rec first=0
+  local id first=0
   in_list "$state" 'needs-review blocked handoff question' && ! policy_configured && repo_is_new && first=1
   id="$(date -u +%Y%m%dT%H%M%SZ)-$(head -c4 /dev/urandom | xxd -p)"
   printf '%s\n' "$body" >"$BUS/msg/$id.md"
@@ -1946,6 +1999,7 @@ cmd_post() {
 
   [ "$assign" = '@lead' ] && printf 'note: nobody supervises %s, so the lead owns this (team rule owner=%s)\n' \
     "$to" "$(policy_get owner)" >&2
+  fi
 
   if [ -n "$fold" ]; then
     printf 'delivery: folded into %s, which %s has not read yet; not woken again\n' "$fold" "$to"; return 0
@@ -2645,7 +2699,7 @@ cmd_read() {
 
 cmd_show() {
   [ $# -ge 1 ] && valid_id "$1" || die "show: needs a packet id"
-  lq '$L[] | select((.kind == "msg" and .id == $id) or ((.kind == "resolve" or .kind == "delivery") and .msg == $id)
+  lq '$L[] | select((.kind == "msg" and .id == $id) or ((.kind == "resolve" or .kind == "delivery" or .kind == "update") and .msg == $id)
                     or (.kind == "msg" and .re == $id))' --arg id "$1" | sanitize
   # The proof, entry by entry, against the commit the request asks about.
   lq "$JQ_PROOF"'$L[] | select(.kind == "msg" and .id == $id and (.sha // "") != "") | . as $m
@@ -3192,11 +3246,12 @@ watch_repo() {
   # the item's own repo.
   local lastto
   lastto=$(lq 'reduce ($L[] | select(.kind == "msg")) as $m ({}; .[$m.from][$m.to] = ([(.[$m.from][$m.to] // 0), ($m.epoch // 0)] | max))')
-  items=$(lq 'closed($L) as $c | file_map($L) as $fm
+  items=$(lq 'closed($L) as $c | file_map($L) as $fm | updates($L) as $u
     | (reduce ($L[] | select(.kind == "msg" and (.re // null) != null)) as $r ({}; .[$r.re] += [$r.from])) as $replies
     | [$L[] | select(.kind == "msg" and same_repo($me) and ((.probe // false) | not) and (.alert // null) == null
-                     and (.epoch // 0) >= $now - $maxage and (.epoch // 0) >= $since and .from != $me.addr
-                     and ($c[.id] | not))
+                     and .from != $me.addr and ($c[.id] | not))
+      | apply_update($u)
+      | select((.epoch // 0) >= $now - $maxage and (.epoch // 0) >= $since)
       # Work items, open; and answers sent to one seat (a reply carrying re:),
       # which its asker is waiting on just as much. Answers need no closing:
       # read is done.
@@ -4331,13 +4386,14 @@ snapshot_json() {
     def age($e): ($now - $e) as $s | if $s < 3600 then "\($s / 60 | floor)m" elif $s < 86400 then "\($s / 3600 | floor)h" else "\($s / 86400 | floor)d" end;
     def live($a): $seats | any(.addr == $a or .scope == $a);
     [inputs | fromjson? // empty] as $L
-    | closed($L) as $c | file_map($L) as $fm | lane_rows($L) as $lr
+    | closed($L) as $c | file_map($L) as $fm | lane_rows($L) as $lr | updates($L) as $u
     # A lane and the lanes above it, nearest first (see JQ_UP), per repo.
     | def chain($rid; $l): [limit(16; $l | select(. != "") | recurse(($lr[$rid + ":" + .].parent // "") | select(. != "")))]
         | reduce .[] as $x ([]; if index($x) then . else . + [$x] end);
       ($seats | map({(.addr): .}) | add // {}) as $by
-    | (reduce ($L[] | select(.kind == "msg")) as $m ({}; .[$m.id] = ($m.subject // ""))) as $subj
-    | [$L[] | select(.kind == "msg" and sup and ($c[.id] | not) and ((.probe // false) | not))
+    | (reduce ($L[] | select(.kind == "msg") | apply_update($u)) as $m ({}; .[$m.id] = ($m.subject // ""))) as $subj
+    | [$L[] | select(.kind == "msg" and ($c[.id] | not) and ((.probe // false) | not))
+        | apply_update($u) | select(sup)
         | . + {lane: item_lane($fm)}
         | (.repo_id // "") as $rid | ($lanepms[$rid] // {}) as $lp | .id as $id
         | (if .to == "@lead" or .assign == "@lead" then "lead"
@@ -4683,6 +4739,7 @@ cmd_gc() {
   local old='(fromjson? // {}) as $j | ($j.epoch | type) == "number" and $j.epoch < $cut
              and (($j.kind == "msg" and $open[$j.id // ""]) | not)
              and (($j.kind == "resolve" and $kept[0][$j.msg // ""]) | not)
+             and (($j.kind == "update" and $kept[0][$j.msg // ""]) | not)
              and (($j.kind == "msg" and ($j.close // null) != null and $kept[0][$j.re // ""]) | not)
              and ($j.kind != "lane" and $j.kind != "file" and $j.kind != "decision")'
   jq -rR --argjson cut "$cut" --argjson open "$open" --slurpfile kept "$LEDGER.kept" ". as \$raw | select($old) | \$raw" \
@@ -5000,6 +5057,8 @@ agent-bus — handoff bus for coding agents sharing repos and worktrees.
       --state needs-review|blocked|handoff|question|done|fyi   default fyi
       -m <body> | --file <f> | stdin    --subject <s>    --touched a,b | auto
       --re <id>               reply to a packet
+      --new                   always create a new item instead of updating an open
+                              matching one from this seat
       --new-thread            with thread_reports=on: do not thread this post
                               onto your open assignment
       --proof auto|none       with needs-review: name the commit (HEAD) and

@@ -37,6 +37,19 @@ CODEX_SETTINGS="${AGENT_BUS_CODEX_SETTINGS:-${CODEX_HOME:-$HOME/.codex}/hooks.js
 ANTIGRAVITY_DIR="${AGENT_BUS_ANTIGRAVITY_DIR:-$HOME/.gemini/config}"
 PI_DIR="${PI_CODING_AGENT_DIR:-$HOME/.pi/agent}"
 
+# The agents on this machine, as flags. The one place hosts are detected: the
+# CLI (`agent-bus hooks`, `init`) and install.sh ask here with --detect.
+detect_hosts() {
+  local f=''
+  { [ -d "${CLAUDE_CONFIG_DIR:-$HOME/.claude}" ] || command -v claude >/dev/null 2>&1; } && f="$f --claude"
+  { [ -d "$HOME/.config/opencode" ] || command -v opencode >/dev/null 2>&1; } && f="$f --opencode"
+  { [ -d "${CODEX_HOME:-$HOME/.codex}" ] && command -v python3 >/dev/null 2>&1; } && f="$f --codex"
+  { [ -d "$ANTIGRAVITY_DIR" ] || [ -d /Applications/Antigravity.app ] || command -v agy >/dev/null 2>&1; } && f="$f --antigravity"
+  { [ -d "$PI_DIR" ] || command -v pi >/dev/null 2>&1; } && f="$f --pi"
+  printf '%s' "$f"
+}
+case " $* " in *" --detect "*) detect_hosts; echo; exit 0 ;; esac
+
 do_claude=0 do_opencode=0 do_codex=0 do_antigravity=0 do_pi=0 uninstall=0 legacy=0
 for a in "$@"; do
   case "$a" in

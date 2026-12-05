@@ -116,5 +116,14 @@ assert_has "brew hooks use the opt path" "$B/opt/agent-bus/libexec/bin/agent-bus
 assert_eq "brew skill uses the opt path" "$B/opt/agent-bus/libexec/skills/agent-bus" "$(readlink "$HOME/.claude/skills/agent-bus")"
 assert_has "brew refuses update" "brew upgrade agent-bus" "$("$B/bin/agent-bus" update 2>&1 || true)"
 
+# A release install and uninstall cover Pi too (install.sh asks install-hooks.sh).
+mkdir -p "$HOME/.pi/agent"
+out=$(inst 9.9.3 2>&1)
+assert_has "a release install wires Pi when it is here" "pi:       installed" "$out"
+assert_eq "with the extension in place" yes "$([ -f "$HOME/.pi/agent/extensions/agent-bus/index.ts" ] && echo yes)"
+"$ROOT/install.sh" --uninstall >/dev/null 2>&1
+assert_eq "a release uninstall removes it" "no no" \
+  "$([ -e "$HOME/.pi/agent/extensions/agent-bus" ] && echo yes || echo no) $([ -e "$HOME/.pi/agent/skills/agent-bus" ] && echo yes || echo no)"
+
 printf '\n%d passed, %d failed\n' "$pass" "$fail"
 ((fail == 0))

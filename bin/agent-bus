@@ -179,11 +179,12 @@ codex_idle_cut() { printf '%s' "$(( $(now_epoch) - CODEX_MAX_IDLE_TTL ))"; }
 
 resolve_identity() {
   TOOL="${AGENT_BUS_TOOL:-}"
-  # Both Claude's and Pi's markers: one host was started from the other's
-  # shell and passed its markers on. The nearer host process runs this command.
-  if [ -z "$TOOL" ] && [ -n "${CLAUDECODE:-}" ] \
-     && { [ -n "${PI_SESSION_ID:-}" ] || [ "${AI_AGENT:-}" = pi ] || [ "${PI_CODING_AGENT:-}" = true ]; }; then
-    TOOL=$(nearest_host claude pi)
+  # Pi's markers with another host's: one was started from the other's shell
+  # and passed its markers on. The nearer host process runs this command; when
+  # it is not Pi, the usual order below picks among the others.
+  if [ -z "$TOOL" ] && { [ -n "${PI_SESSION_ID:-}" ] || [ "${AI_AGENT:-}" = pi ] || [ "${PI_CODING_AGENT:-}" = true ]; } \
+     && [ -n "${CLAUDECODE:-}${OPENCODE:-}${OPENCODE_SESSION_ID:-}${CODEX_THREAD_ID:-}${ANTIGRAVITY_CONVERSATION_ID:-}" ]; then
+    [ "$(nearest_host claude opencode codex agy pi)" = pi ] && TOOL=pi
   fi
   if [ -z "$TOOL" ]; then
     if [ -n "${CLAUDECODE:-}" ]; then TOOL=claude
@@ -282,7 +283,10 @@ nearest_host() {
   for i in 1 2 3 4 5 6 7 8 9 10 11 12; do
     case "$p" in ''|*[!0-9]*|0|1) break ;; esac
     c=$(ps -o comm= -p "$p" 2>/dev/null) || break
-    for h in "$@"; do [ "${c##*/}" = "$h" ] && { echo "$h"; return 0; }; done
+    c=$(printf '%s' "${c##*/}" | tr '[:upper:]' '[:lower:]')
+    for h in "$@"; do case "$c" in "$h"|"$h-"*|"$h."*) echo "$h"; return 0 ;; esac; done
+    # The Antigravity desktop app runs its agent's commands under its own processes.
+    case " $* " in *" agy "*) case "$(ps -o comm= -p "$p" 2>/dev/null)" in */Antigravity.app/*) echo agy; return 0 ;; esac ;; esac
     p=$(ps -o ppid= -p "$p" 2>/dev/null | tr -d ' ')
   done
 }
@@ -712,6 +716,19 @@ state_update() {
   [ -n "$prev" ] || prev='{}'
   jq -c "$@" "$filter" <<<"$prev" >"$f.tmp" && mv "$f.tmp" "$f"
   bus_unlock "$f"
+}
+# A host that confirms delivery itself (the Pi extension) sets
+# AGENT_BUS_DEFER_ACK to a file: digest and stop-hook write the ids they showed
+# there instead of marking them read, and the host runs `agent-bus ack <ids>`
+# once the text is in the session. Anything it never acks stays unread.
+deliver_read() { # ids-json
+  if [ -n "${AGENT_BUS_DEFER_ACK:-}" ]; then printf '%s\n' "$1" >"$AGENT_BUS_DEFER_ACK" 2>/dev/null || true
+  else mark_read "$1"; fi
+}
+cmd_ack() {
+  local ids; ids=$(printf '%s\n' "$@" | jq -Rsc 'split("\n") | map(select(test("^[0-9]{8}T[0-9]{6}Z-[0-9a-f]{8}$")))')
+  [ "$ids" = '[]' ] && die "ack: usage — agent-bus ack <packet-id>..."
+  mark_read "$ids"
 }
 mark_read() { state_update '.read = ((.read // []) + $ids | unique | .[-500:]) | .read_at = $now' --argjson ids "$1" --argjson now "$(now_epoch)"; }
 reset_wake() { state_update '.wakes = 0'; }
@@ -1408,15 +1425,7 @@ cmd_version() {
 INSTALL_URL="https://raw.githubusercontent.com/${AGENT_BUS_REPO:-scottbaggett/agent-bus}/main/install.sh"
 
 # Agents on this machine, as install-hooks.sh flags.
-host_flags() {
-  local f=''
-  { [ -d "${CLAUDE_CONFIG_DIR:-$HOME/.claude}" ] || command -v claude >/dev/null 2>&1; } && f="$f --claude"
-  { [ -d "$HOME/.config/opencode" ] || command -v opencode >/dev/null 2>&1; } && f="$f --opencode"
-  { [ -d "${CODEX_HOME:-$HOME/.codex}" ] && command -v python3 >/dev/null 2>&1; } && f="$f --codex"
-  { [ -d "${AGENT_BUS_ANTIGRAVITY_DIR:-$HOME/.gemini/config}" ] || [ -d /Applications/Antigravity.app ] || command -v agy >/dev/null 2>&1; } && f="$f --antigravity"
-  { [ -d "${PI_CODING_AGENT_DIR:-$HOME/.pi/agent}" ] || command -v pi >/dev/null 2>&1; } && f="$f --pi"
-  printf '%s' "$f"
-}
+host_flags() { "$(self_root)/install-hooks.sh" --detect; }
 
 # `agent-bus hooks [flags]`: (re)wire the agents on this machine to this CLI.
 # No host flags: every agent found here.
@@ -2623,7 +2632,7 @@ cmd_read() {
   ((!digest)) && ((n_other > 0)) && printf '(%d other claim(s) in this repo: agent-bus claims)\n' "$n_other"
   [ -n "$rows" ] && printf '\n%s\n' "$HINTS"
   # Both hosts inject hook stdout into the model, so a digest is a delivery.
-  if [ -n "$rows" ] && ((!peek)); then mark_read "$RENDERED_IDS"; fi
+  if [ -n "$rows" ] && ((!peek)); then deliver_read "$RENDERED_IDS"; fi
   return 0
 }
 
@@ -4550,7 +4559,7 @@ cmd_stop_hook() {
   text=$(printf 'agent-bus: %s item(s) you own — act on them before stopping.\n(%s)\n' "$n" "$PEER_BANNER"
     render_packets <<<"$rows"; printf '\n%s\n' "$HINTS")
   # render_packets ran in a subshell above; recompute the ids here.
-  mark_read "$(jq -sc 'map(.id)' <<<"$rows")"
+  deliver_read "$(jq -sc 'map(.id)' <<<"$rows")"
   state_update '.wakes = ((.wakes // 0) + 1) | .last_wake = $now' --argjson now "$(now_epoch)"
   ((WAKE_BUDGET > 0)) && wake_limit="$WAKE_BUDGET" || wake_limit="unlimited"
   AGENT_BUS_ACTIVITY=working touch_seat
@@ -5174,6 +5183,7 @@ case "$cmd" in
   doctor) cmd_doctor ;;
   gc) cmd_gc "$@" ;;
   stop-hook) cmd_stop_hook ;;
+  ack) touch_seat; cmd_ack "$@" ;;
   watch) cmd_watch "$@" ;;
   wait) touch_seat; cmd_wait "$@" ;;
   proof) touch_seat; cmd_proof "$@" ;;

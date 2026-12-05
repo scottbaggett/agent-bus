@@ -50,7 +50,7 @@ SH
 cat >"$T/bin/glab" <<SH
 #!/bin/sh
 # glab mr list --source-branch <b> --all --output json
-case "\$4" in feat-merged|feat-dirty|feat-unpushed|feat-pm|feat-exempt|feat-busy|feat-stalepm|feat-where) echo '[{"state":"merged"}]' ;; *) echo '[{"state":"opened"}]' ;; esac
+case "\$4" in feat-merged|feat-dirty|feat-unpushed|feat-pm|feat-exempt|feat-busy|feat-stalepm|feat-where|feat-sib-merged|feat-main-sib) echo '[{"state":"merged"}]' ;; *) echo '[{"state":"opened"}]' ;; esac
 SH
 chmod +x "$T/bin/"*
 export AGENT_BUS_HC="$T/bin/hc" AGENT_BUS_DOCKER="$T/bin/docker" AGENT_BUS_GLAB="$T/bin/glab"
@@ -124,8 +124,8 @@ nw=$(pm post --to "$B1" --state handoff -m "# new work for a retired seat" | ido
 jq -c --arg id "$nw" 'if .id == $id then .epoch -= 700 else . end' "$L" >"$L.t" && mv "$L.t" "$L"
 out=$(R "${SON[@]}" "$BIN" watch --here)
 assert_has "work for a retired seat is not delivered to it" "wake $B1 for $nw: retired" "$out"
-assert_has "its sender hears how to resume it" "resume it to hand it this work: cd $T/w1 && opencode -s b1" \
-  "$(cat "$AGENT_BUS_HOME/msg/$(jq -r --arg id "$nw" 'select(.kind == "msg" and .re == $id) | .id' "$L" | head -1).md" | tr 'R' 'r')"
+assert_has "its sender hears how to resume it" "esume it to hand it this work: cd $T/w1 && opencode -s b1" \
+  "$(cat "$AGENT_BUS_HOME/msg/$(jq -r --arg id "$nw" 'select(.kind == "msg" and .re == $id) | .id' "$L" | head -1).md")"
 f="$AGENT_BUS_HOME/seats/$(printf '%s' "$B1" | tr '/' '_').json"
 jq -c '.activity = "working"' "$f" >"$f.t" && mv "$f.t" "$f"
 nw2=$(pm post --to "$B1" --state question -m "# after a resume" | idof)
@@ -165,6 +165,23 @@ out=$(R "$BIN" watch --retire-dry-run --here)
 assert_lacks "a PM whose role file names its old address (same session) is never retired" "$(addr b9 w9)" "$out"
 assert_lacks "nor a seat in a terminal titled '/ PM'" "$(addr b10 w10)" "$out"
 assert_lacks "nor a seat in the repo's main checkout" "claude/main" "$out"
+
+# --- session siblings: an open PR on a sibling worktree blocks retire; an idle main sibling does not ---
+wt w12a feat-sib-merged; wt w12b feat-sib-open; wt w13 feat-main-sib
+seat b12 w12a stop-hook </dev/null >/dev/null
+seat b12 w12b stop-hook </dev/null >/dev/null
+seat b13 w13 stop-hook </dev/null >/dev/null
+seat b13 repo stop-hook </dev/null >/dev/null
+jq -c --arg t12 "$T/w12a" --arg t13 "$T/w13" '.terminals += [
+  {"address":"t12","agent":"opencode","status":"idle","state":"live","cwd":$t12},
+  {"address":"t13","agent":"opencode","status":"idle","state":"live","cwd":$t13}]' "$T/hc.json" >"$T/hc.t" && mv "$T/hc.t" "$T/hc.json"
+for f in "$AGENT_BUS_HOME"/seats/*.json; do jq -c '.epoch -= 4000 | .activity_at = ((.activity_at // .epoch) - 4000)' "$f" >"$f.t" && mv "$f.t" "$f"; done
+jq -c '.epoch -= 4000' "$L" >"$L.t" && mv "$L.t" "$L"
+: >"$T/hc.log"
+out=$(R env AGENT_BUS_POLICY_SUPERVISE=on AGENT_BUS_WATCH_SINCE=1 AGENT_BUS_POLICY_RETIRE=on "$BIN" watch --here)
+assert_lacks "a merged seat whose session has an open sibling PR is not retired" "retired $(addr b12 w12a)" "$out"
+assert_lacks "and its terminal is not killed" "kill t12" "$(cat "$T/hc.log")"
+assert_has "a main-branch sibling with no work does not block retire" "retired $(addr b13 w13)" "$out"
 
 printf '\n%d passed, %d failed\n' "$pass" "$fail"
 ((fail == 0))

@@ -1223,7 +1223,7 @@ assert_has "gc keeps old re-filings" '"lane":"salt-3001"' "$(cat "$BUS_HOME/ledg
 
 # Concurrent appends: 10 parallel posts must all land in the ledger.
 # Use a unique subject prefix that no other test produces.
-for _i in $(seq 1 10); do a post --to "$B" -m "# locktest_conc$_i" >/dev/null & done
+for _i in a b c d e f g h i j; do a post --to "$B" -m "# locktest_conc_$_i" >/dev/null & done
 wait || true
 # -c ensures compact (single-line) JSON output so wc -l counts rows correctly.
 conc_n=$(jq -rcR 'fromjson? // empty | select(.kind=="msg" and (.subject | startswith("locktest_conc")))' \
@@ -1260,7 +1260,7 @@ fi
 b read >/dev/null
 
 # Many writers and gc at once: no post is lost.
-for _i in $(seq 1 12); do a post --to "$B" -m "# stress_$_i" >/dev/null 2>&1 & done
+for _i in a b c d e f g h i j k l; do a post --to "$B" -m "# stress_$_i" >/dev/null 2>&1 & done
 for _g in 1 2 3; do "$BIN" gc >/dev/null 2>&1 & done
 wait
 assert_eq "twelve concurrent posts and three gc runs lose nothing" 12 \
@@ -1286,8 +1286,8 @@ for _i in $(seq 1 50); do
   printf '{"kind":"msg","id":"20200301T%06dZ-%08x","epoch":1,"from":"x","to":"@all","state":"fyi","subject":"gcold%d"}\n' \
     "$_i" "$_i" "$_i" >> "$BUS_HOME/ledger.jsonl"
 done
-( a post --new --to "$B" -m "# locktest_race1" >/dev/null
-  a post --new --to "$B" -m "# locktest_race2" >/dev/null ) &
+( a post --to "$B" -m "# locktest_race_a" >/dev/null
+  a post --to "$B" -m "# locktest_race_b" >/dev/null ) &
 _POSTER=$!
 "$BIN" gc >/dev/null
 wait $_POSTER

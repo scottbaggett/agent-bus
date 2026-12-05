@@ -1841,6 +1841,25 @@ cmd_post() {
       fi
     fi ;;
   esac
+  # thread_reports: a worker's report rides on the assignment it answers, and
+  # a second post right behind an unread first one folds into it instead of
+  # waking the recipient twice.
+  if [ -z "$re" ] && [ -z "$close" ] && ((!new_thread)) && [ "$TOOL" != watch ] \
+     && [ "$(policy_get thread_reports)" = on ]; then
+    local recent assigned
+    case "$to" in */*.*)
+      recent=$(lq 'closed($L) as $c | [$L[] | select(.kind == "msg" and .from == $me.addr and .to == $to and .state == $state
+                    and (.epoch // 0) >= $now - 120 and ($c[.id] | not) and (.id as $i | $read | index($i) | not))] | last | .id // empty' \
+        --arg to "$to" --arg state "$state" --argjson now "$(now_epoch)" \
+        --argjson read "$(jq -c '.read // []' "$BUS/state/$(slugify "$to").json" 2>/dev/null || echo '[]')")
+      [ -n "$recent" ] && { re="$recent"; fold="$recent"; } ;;
+    esac
+    if [ -z "$re" ]; then
+      assigned=$(lq 'closed($L) as $c | [$L[] | select(.kind == "msg" and sup and (.to == $me.addr or .to == $me.scope)
+                      and .from == $to and ($c[.id] | not)) | .id] | if length == 1 then .[0] else empty end' --arg to "$to")
+      [ -n "$assigned" ] && { re="$assigned"; printf 'threaded on %s, your open assignment from %s (--new-thread to start fresh)\n' "$re" "$to"; }
+    fi
+  fi
   # A work item must have an owner. Sent to a broadcast that no PM covers, it
   # would have none: policy decides whether to refuse it or give it to the lead.
   local assign=''
@@ -1908,18 +1927,18 @@ cmd_post() {
   [ -n "$subject" ] || subject=$(printf '%s' "$body" | sed -n '1{s/^#\{1,\} *//;s/\r$//;p;}' | cut -c1-120)
   subject=$(printf '%s' "$subject" | tr '\r\n' '  ')
 
-  # One alert, updated in place: a non-reply work item or fyi from the same
+  # One alert, updated in place: a non-reply fyi or blocked alert from the same
   # seat with the same normalized subject to the same recipient updates the
   # open item instead of piling up duplicates. Opt out with --new.
   local rec='' dup=''
-  if [ -z "$re" ] && [ -z "$close" ] && ((!new_item)) && in_list "$state" 'needs-review blocked handoff question fyi'; then
+  if [ -z "$re" ] && [ -z "$close" ] && ((!new_item)) && in_list "$state" 'fyi blocked'; then
     local ns; ns=$(jq -nr --arg s "${subject:0:200}" "$JQ_CLOSE"'$s | norm_subj')
     if [ -n "$ns" ]; then
       dup=$(lq 'closed($L) as $c | updates($L) as $u
         | [$L[] | select(.kind == "msg" and .from == $me.addr and .to == $to
                          and (.re // null) == null and same_repo($me) and ($c[.id] | not))
            | apply_update($u)
-           | select((.subject | norm_subj) == $ns)] | last // empty' --arg to "$to" --arg ns "$ns")
+           | select((.state == "fyi" or .state == "blocked") and (.subject | norm_subj) == $ns)] | last // empty' --arg to "$to" --arg ns "$ns")
     fi
   fi
   if [ -n "$dup" ]; then
@@ -1935,26 +1954,6 @@ cmd_post() {
       '. + {ts:$ts,epoch:$epoch,subject:$subject,state:$state}' <<<"$dup")
     printf 'updated %s\n' "$dup_id"
   else
-  # thread_reports: a worker's report rides on the assignment it answers, and
-  # a second post right behind an unread first one folds into it instead of
-  # waking the recipient twice.
-  if [ -z "$re" ] && [ -z "$close" ] && ((!new_thread)) && [ "$TOOL" != watch ] \
-     && [ "$(policy_get thread_reports)" = on ]; then
-    local recent assigned
-    case "$to" in */*.*)
-      recent=$(lq 'closed($L) as $c | [$L[] | select(.kind == "msg" and .from == $me.addr and .to == $to and .state == $state
-                    and (.epoch // 0) >= $now - 120 and ($c[.id] | not) and (.id as $i | $read | index($i) | not))] | last | .id // empty' \
-        --arg to "$to" --arg state "$state" --argjson now "$(now_epoch)" \
-        --argjson read "$(jq -c '.read // []' "$BUS/state/$(slugify "$to").json" 2>/dev/null || echo '[]')")
-      [ -n "$recent" ] && { re="$recent"; fold="$recent"; } ;;
-    esac
-    if [ -z "$re" ]; then
-      assigned=$(lq 'closed($L) as $c | [$L[] | select(.kind == "msg" and sup and (.to == $me.addr or .to == $me.scope)
-                      and .from == $to and ($c[.id] | not)) | .id] | if length == 1 then .[0] else empty end' --arg to "$to")
-      [ -n "$assigned" ] && { re="$assigned"; printf 'threaded on %s, your open assignment from %s (--new-thread to start fresh)\n' "$re" "$to"; }
-    fi
-  fi
-
   # A lane taken from a ticket key also travels as an external reference.
   local ref=''
   if [ "$LANE_SRC" = branch ] || [ "$LANE_SRC" = worktree ]; then ref=$(printf '%s' "$LANE" | tr a-z A-Z); fi

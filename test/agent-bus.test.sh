@@ -258,7 +258,7 @@ assert_eq "AGENT_BUS_OPENCODE_POLL_MIN=0 turns the limit off" "block" "$(AGENT_B
 
 # Default (AGENT_BUS_WAKE_BUDGET unset or 0) is unlimited: every stop-hook delivers.
 for _i in 1 2 3 4; do
-  a post --new --to "$C" --state question -m "# unl$_i" >/dev/null
+  a post --to "$C" --state question -m "# unl$_i" >/dev/null
   assert_eq "unlimited default: wake $_i delivers" "block" "$(c stop-hook </dev/null | jq -r .decision)"
 done
 assert_has "whoami shows wakes/unlimited" "wake     4/unlimited" "$(c whoami)"
@@ -269,13 +269,13 @@ c read >/dev/null
 
 # Opt-in: AGENT_BUS_WAKE_BUDGET=3 re-enables the hard stop (resets on close).
 for _i in 1 2 3 4; do
-  a post --new --to "$C" --state question -m "# limq$_i" >/dev/null
+  a post --to "$C" --state question -m "# limq$_i" >/dev/null
   AGENT_BUS_WAKE_BUDGET=3 c stop-hook </dev/null >/dev/null
 done
-a post --new --to "$C" --state question -m '# limq5' >/dev/null
+a post --to "$C" --state question -m '# limq5' >/dev/null
 assert_eq "opt-in budget exhausted: no wake" "{}" "$(AGENT_BUS_WAKE_BUDGET=3 c stop-hook </dev/null)"
 assert_has "whoami shows the spent budget" "wake     3/3" "$(AGENT_BUS_WAKE_BUDGET=3 c whoami)"
-_limq=$(a post --new --to "$C" --state question -m '# limq6' | idof)
+_limq=$(a post --to "$C" --state question -m '# limq6' | idof)
 AGENT_BUS_WAKE_BUDGET=3 c resolve "$_limq" --reason done >/dev/null
 assert_eq "closing resets the opt-in budget" "block" "$(AGENT_BUS_WAKE_BUDGET=3 c stop-hook </dev/null | jq -r .decision)"
 assert_eq "stop-hook is JSON on junk stdin" "{}" "$(printf 'garbage' | c stop-hook)"
@@ -1096,9 +1096,9 @@ PY
     "$(cat "$BUS_HOME/ledger.jsonl")"
 
   # Opt-in budget exhaustion (AGENT_BUS_WAKE_BUDGET=3; first post above used slot 1)
-  w2=$(AGENT_BUS_WAKE_BUDGET=3 AGENT_BUS_NO_PUSH=0 a post --new --to "$GADDR" --state question -m '# q2' | idof)
-  AGENT_BUS_WAKE_BUDGET=3 AGENT_BUS_NO_PUSH=0 a post --new --to "$GADDR" --state question -m '# q3' >/dev/null
-  out=$(AGENT_BUS_WAKE_BUDGET=3 AGENT_BUS_NO_PUSH=0 a post --new --to "$GADDR" --state question -m '# q4' 2>&1)
+  w2=$(AGENT_BUS_WAKE_BUDGET=3 AGENT_BUS_NO_PUSH=0 a post --to "$GADDR" --state question -m '# q2' | idof)
+  AGENT_BUS_WAKE_BUDGET=3 AGENT_BUS_NO_PUSH=0 a post --to "$GADDR" --state question -m '# q3' >/dev/null
+  out=$(AGENT_BUS_WAKE_BUDGET=3 AGENT_BUS_NO_PUSH=0 a post --to "$GADDR" --state question -m '# q4' 2>&1)
   assert_has "opt-in budget exhausted: delivery skipped" "budget_exhausted" "$out"
   assert_has "delivery row for exhausted attempt" '"status":"budget_exhausted"' \
     "$(cat "$BUS_HOME/ledger.jsonl")"
@@ -1716,6 +1716,17 @@ out_new=$(dd_bus mon wmon post --new --to "$DD_LEAD" --state blocked -s "tX is l
 id_new=$(idof <<<"$out_new")
 assert_has "dedupe: --new posts a new item" "posted " "$out_new"
 [ -n "$id_new" ] && [ "$id_new" != "$id_after_close" ] && ok "dedupe: --new gets distinct id" || bad "dedupe: --new gets distinct id" "$id_new"
+
+# 5. Real work items (handoff) never dedupe: Review PR #1 and Review PR #2 stay two open items with their own bodies
+ho1_out=$(dd_bus mon wmon post --to "$DD_LEAD" --state handoff -s "Review PR #1" -m "Body for PR 1")
+ho1_id=$(idof <<<"$ho1_out")
+ho2_out=$(dd_bus mon wmon post --to "$DD_LEAD" --state handoff -s "Review PR #2" -m "Body for PR 2")
+ho2_id=$(idof <<<"$ho2_out")
+assert_has "dedupe: second handoff posts a new item" "posted " "$ho2_out"
+[ -n "$ho1_id" ] && [ -n "$ho2_id" ] && [ "$ho1_id" != "$ho2_id" ] && ok "dedupe: two handoffs get distinct ids" || bad "dedupe: two handoffs get distinct ids" "$ho1_id vs $ho2_id"
+assert_has "dedupe: first handoff keeps its own body" "Body for PR 1" "$(dd_bus lead wlead show "$ho1_id")"
+assert_has "dedupe: second handoff keeps its own body" "Body for PR 2" "$(dd_bus lead wlead show "$ho2_id")"
+assert_eq "dedupe: both handoffs remain open in snapshot" "2" "$(dd_bus lead wlead snapshot | jq --arg a "$ho1_id" --arg b "$ho2_id" '[.open[] | select(.id == $a or .id == $b)] | length')"
 
 rm -rf "$DD"
 

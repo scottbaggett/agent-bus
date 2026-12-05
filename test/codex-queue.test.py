@@ -62,9 +62,9 @@ sys.exit(int(os.environ.get('FAKE_QUEUE_EXIT', '0')))
         self.cmd('codex', 'enable')
         return self.seat()['addr']
 
-    def post(self, target, body='peer-content-should-stay-on-bus', new=False, **kw):
-        args = ['post'] + (['--new'] if new else []) + ['--to', target, '--state', 'question', '-m', body]
-        return self.cmd(*args, tool='claude', session='sender', **kw)
+    def post(self, target, body='peer-content-should-stay-on-bus', **kw):
+        return self.cmd('post', '--to', target, '--state', 'question', '-m', body,
+                        tool='claude', session='sender', **kw)
 
     def rows(self, kind):
         return [r for r in map(json.loads, (self.home / 'bus/ledger.jsonl').read_text().splitlines()) if r['kind']==kind]
@@ -121,7 +121,7 @@ sys.exit(int(os.environ.get('FAKE_QUEUE_EXIT', '0')))
         self.env['AGENT_BUS_WAKE_BUDGET'] = '3'
         target = self.enable()
         # Each read makes the next post eligible for a fresh notice.
-        for _ in range(4): self.post(target, new=True); self.cmd('read')
+        for _ in range(4): self.post(target); self.cmd('read')
         self.assertEqual(len(self.requests()), 3)
         self.assertEqual(self.rows('delivery')[-1]['status'], 'budget_exhausted')
         self.assertEqual(json.loads(self.cmd('codex','status').stdout)['mode'],'budget_exhausted')
@@ -129,7 +129,7 @@ sys.exit(int(os.environ.get('FAKE_QUEUE_EXIT', '0')))
         self.cmd('post','--to','claude/sender','--re',original,'--close','done','--state','done','-m','reply',
                  extra={'AGENT_BUS_NO_PUSH':'1'})
         self.assertEqual(json.loads(self.state().read_text())['wakes'], 0)
-        self.post(target, new=True)
+        self.post(target)
         self.assertEqual(len(self.requests()), 4)
 
     def test_pm_routing_deduplicates_thread_and_read_ack_is_explicit(self):
@@ -170,11 +170,11 @@ sys.exit(int(os.environ.get('FAKE_QUEUE_EXIT', '0')))
 
     def test_one_notice_until_read(self):
         target = self.enable()
-        self.post(target, new=True); self.post(target, new=True)
+        self.post(target); self.post(target)
         self.assertEqual(len(self.requests()), 1)
         self.assertEqual(self.rows('delivery')[-1]['status'], 'already_notified')
         self.cmd('read')
-        self.post(target, new=True)
+        self.post(target)
         self.assertEqual(len(self.requests()), 2)
 
     def test_missing_binary_does_not_lose_packet(self):

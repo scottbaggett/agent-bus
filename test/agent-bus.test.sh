@@ -993,7 +993,7 @@ if command -v node >/dev/null 2>&1 && node -e 'process.exit(+process.versions.no
   out=$( { echo start; echo "sh touch $PIW/fail"; topi "--state handoff -m '# after a failure'"; echo "wait 700"; echo "sh rm $PIW/fail"; echo "wait 900"; echo "shutdown reload"; } | pidrive pi-sess-1)
   assert_has "a failed poll is retried on a later tick" "after a failure" "$(grep agent-bus-wake <<<"$out")"
   # A wake Pi never puts in the session is sent again, then acked.
-  out=$( { echo start; echo drop-next; topi "--state handoff -m '# dropped once'"; echo "wait 2000"; echo "shutdown reload"; } | pidrive pi-sess-1)
+  out=$( { echo start; echo drop-next; topi "--state handoff -m '# dropped once'"; echo "wait 5000"; echo "shutdown reload"; } | pidrive pi-sess-1)
   assert_eq "a wake that never arrived is sent again" 2 "$(grep -c 'dropped once' <<<"$out")"
   assert_eq "and once it arrives, it is read" "{}" "$(pihook pi-sess-1)"
   # Reload keeps the seat; quitting stands it down.

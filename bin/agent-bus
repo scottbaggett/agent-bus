@@ -279,7 +279,7 @@ agent_pid() {
   case "$TOOL" in claude|opencode|codex|antigravity) ;; *) return 0 ;; esac
   local pn; pn=$(tool_proc "$TOOL")
   if [ "$TOOL" = claude ]; then
-    p=${CLAUDE_CODE_MESSAGING_SOCKET##*/}; p=${p%.sock}
+    p=${CLAUDE_CODE_MESSAGING_SOCKET:-}; p=${p##*/}; p=${p%.sock}
     case "$p" in ''|*[!0-9]*) ;; *) kill -0 "$p" 2>/dev/null && { echo "$p"; return 0; } ;; esac
   fi
   p=$PPID

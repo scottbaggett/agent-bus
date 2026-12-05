@@ -1324,7 +1324,7 @@ rm -f "$_cst2"
 # --- #4: grok webhook secret file ---
 if command -v python3 >/dev/null && command -v curl >/dev/null; then
   _GSD=$(mktemp -d)
-  python3 - "$_GSD" <<'PY' &
+  python3 - "$_GSD" 2>"$_GSD/stderr" <<'PY' &
 import http.server, json, os, pathlib, sys
 d = pathlib.Path(sys.argv[1])
 class H(http.server.BaseHTTPRequestHandler):
@@ -1341,6 +1341,7 @@ s.serve_forever()
 PY
   _GSRV=$!
   for _i in $(seq 100); do [ -f "$_GSD/port" ] && break; sleep 0.1; done
+  [ -f "$_GSD/port" ] || { echo "grok secret test server never started:"; cat "$_GSD/stderr"; ps -p $! -o pid,stat,etime,command; }
   _GSD_URL="http://127.0.0.1:$(cat "$_GSD/port")/hook"
 
   # Register with a secret; token value should be stored in secrets file.

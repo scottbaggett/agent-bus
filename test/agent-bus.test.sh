@@ -867,6 +867,38 @@ PY_SOCKET
   out=$(AGENT_BUS_ANTIGRAVITY_POLL=0 agh pre-invocation PreInvocation)
   assert_has "its hook delivers a packet sent to its seat in another folder" "sent to the other folder seat" \
     "$(jq -r '.injectSteps[0].systemMessage.systemMessage // ""' <<<"$out")"
+  # The waker sidecar wakes an idle conversation through agentapi.
+  assert_eq "the plugin carries a waker sidecar the app keeps running" "always /bin/sh" \
+    "$(jq -r '"\(.restart_policy) \(.command)"' "$AGD/plugins/agent-bus/sidecars/waker/sidecar.json")"
+  printf '#!/bin/sh\necho "$*" >>"%s/agentapi.log"\n' "$AGD" >"$AGD/agentapi"; chmod +x "$AGD/agentapi"
+  CONV=0f8e7d6c-1111-2222-3333-444455556666
+  env -u AGENT_BUS_TOOL -u AGENT_BUS_SESSION ANTIGRAVITY_CONVERSATION_ID=$CONV AGENT_BUS_WT=wwake "$BIN" who >/dev/null
+  WK=$(env -u AGENT_BUS_TOOL -u AGENT_BUS_SESSION ANTIGRAVITY_CONVERSATION_ID=$CONV AGENT_BUS_WT=wwake "$BIN" whoami | awk '/^seat/{print $2}')
+  # Age one ledger row by a minute, leaving every other line (even a bad one) as it was.
+  age_row() { jq -Rr --arg id "$1" '. as $l | try (fromjson | if .id == $id then .epoch -= 60 else . end | tojson) catch $l' \
+    "$BUS_HOME/ledger.jsonl" >"$AGD/l" && mv "$AGD/l" "$BUS_HOME/ledger.jsonl"; }
+  wake_once() { env -u AGENT_BUS_TOOL -u AGENT_BUS_SESSION AGENT_BUS_AGENTAPI="$AGD/agentapi" "$@" "$BIN" antigravity-waker --once >/dev/null; }
+  qw=$(seat o3 claude wx post --to "$WK" --state question -m '# wake me' | idof)
+  wake_once env
+  assert_eq "a fresh packet waits out the hooks' head start" "" "$(cat "$AGD/agentapi.log" 2>/dev/null)"
+  age_row "$qw"
+  wake_once env
+  assert_has "then the waker wakes its conversation through agentapi" "agentapi send-message --title agent-bus $CONV agent-bus: packet $qw [question] waits for you" "$(cat "$AGD/agentapi.log")"
+  wake_once env
+  assert_eq "once per packet" 1 "$(grep -c "$qw" "$AGD/agentapi.log")"
+  fw=$(seat o3 claude wx post --to "$WK" -m '# just fyi' | idof)
+  age_row "$fw"
+  wake_once env AGENT_BUS_POLICY_FYI_WAKE=off
+  assert_lacks "an fyi doesn't wake under fyi_wake=off" "$fw" "$(cat "$AGD/agentapi.log")"
+  wake_once env AGENT_BUS_POLICY_FYI_WAKE=named
+  assert_has "a named fyi does under fyi_wake=named" "$fw" "$(cat "$AGD/agentapi.log")"
+  env -u AGENT_BUS_TOOL -u AGENT_BUS_SESSION ANTIGRAVITY_CONVERSATION_ID=$CONV AGENT_BUS_WT=wwake "$BIN" read >/dev/null
+  rd=$(seat o3 claude wx post --to "$WK" --state question -m '# read already' | idof)
+  env -u AGENT_BUS_TOOL -u AGENT_BUS_SESSION ANTIGRAVITY_CONVERSATION_ID=$CONV AGENT_BUS_WT=wwake "$BIN" read >/dev/null
+  age_row "$rd"
+  wake_once env
+  assert_lacks "a packet already read wakes nobody" "$rd" "$(cat "$AGD/agentapi.log")"
+  assert_has "outside Antigravity the waker says why it can't run" "no agentapi here" "$(env -u AGENT_BUS_AGENTAPI -u ANTIGRAVITY_AGENTAPI_EXE PATH=/usr/bin:/bin "$BIN" antigravity-waker --once 2>&1 || true)"
   rm -rf "$AGD"
   # A claim left by an ended seat doesn't block.
   seat h2 opencode wheir claim src/left.ts >/dev/null

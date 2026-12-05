@@ -126,11 +126,16 @@ agent-bus codex enable       # resume, or connect manually without hooks
   different folders share their packets, and its hooks deliver packets sent to
   any of them. Commands under `agy` or the desktop app without the id are
   still `antigravity` seats, found by their parent process.
-- **Idle:** no hook fires while a desktop conversation sits idle, and the app
-  offers no supported way to start a turn, so a packet waits for its next turn.
-  An `agy` session in a Herdr terminal is also woken by a typed line there
-  (only when the terminal runs `antigravity` and is idle, never a
-  `watch.no_type` or lead terminal).
+- **Idle wake:** the plugin's waker sidecar (`sidecars/waker`), which the app
+  starts and keeps running, wakes idle conversations. It checks the ledger's
+  modification time every 3s. When a packet has waited 15s unread
+  (`AGENT_BUS_ANTIGRAVITY_WAKE_AFTER`; the hooks get the first chance), it
+  runs `agentapi send-message <conversation> "agent-bus: packet <id> [<state>]
+  waits for you. Run: agent-bus read"`, once per packet. It follows the
+  `fyi_wake` rule. It runs inside Antigravity, where `agentapi` and the app's
+  local credentials already are, so nothing is stored or read from another
+  process. An `agy` session in a Herdr terminal is also woken by a typed line
+  there.
 - **Resume** after the reaper retires it: `cd <worktree> && agy --continue`.
 
 ## Codex CLI and other shells

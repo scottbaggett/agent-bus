@@ -609,7 +609,9 @@ def lane_of: (.lane // "") as $l
 # lane_of. Needs JQ_LANE.
 JQ_CLOSE='
 def sup: .state as $s | ["needs-review","blocked","handoff","question"] | index($s) != null;
-def file_map($L): reduce ($L[] | select(.kind == "file")) as $f ({}; .[$f.msg] = $f.lane);
+def file_meta($L): reduce ($L | to_entries[] | select(.value.kind == "file")) as $e ({};
+  .[$e.value.msg] = {lane: $e.value.lane, pos: $e.key, epoch: ($e.value.epoch // 0)});
+def file_map($L): file_meta($L) | map_values(.lane);
 def item_lane($fm): $fm[.id] // lane_of;
 # Per "<repo_id>:<lane>": latest state, title and reason, and every sweep as
 # {before, pos}. A sweep closes items of that lane that sit earlier in the ledger
@@ -622,16 +624,19 @@ def lane_rows($L): reduce ($L | to_entries[] | select(.value.kind == "lane")) as
       + (if $r.title then {title: $r.title} else {} end)
       + (if ($r | has("parent")) then {parent: $r.parent} else {} end)
       | if ($r.close_before // 0) > 0 then .sweeps += [{before: $r.close_before, pos: $e.key}] else . end));
-def closed($L): file_map($L) as $fm | lane_rows($L) as $lr
+def closed($L): file_meta($L) as $fmeta | lane_rows($L) as $lr
   | reduce ($L[] | if .kind == "resolve" then .msg
                    elif .kind == "msg" and (.close // null) != null then .re
                    else empty end) as $i ({}; .[$i] = true)
   | if ([$lr[] | .sweeps[]] | length) == 0 then .
     else reduce ($L | to_entries[] | select(.value.kind == "msg" and (.value | sup)) | .key as $pos | .value as $m
-           # The item belongs to its own lane and to a lane it was sent to.
-           | select([($m | item_lane($fm)), (($m.to // "") | select(startswith("@")) | .[1:])]
-                    | any(.[]; . as $ln | ($lr[($m.repo_id // "") + ":" + $ln].sweeps // [])
-                          | any(.[]; .pos > $pos and ($m.epoch // 0) <= .before)))
+           | ($fmeta[$m.id] // null) as $f
+           # The item belongs to its own lane (at filing position/epoch if refiled) and to a lane it was sent to.
+           | select([(if $f != null then {ln: $f.lane, pos: $f.pos, ep: $f.epoch}
+                      else {ln: ($m | lane_of), pos: $pos, ep: ($m.epoch // 0)} end),
+                     (($m.to // "") | select(startswith("@")) | {ln: .[1:], pos: $pos, ep: ($m.epoch // 0)})]
+                    | any(.[]; . as $x | ($lr[($m.repo_id // "") + ":" + $x.ln].sweeps // [])
+                          | any(.[]; .pos > $x.pos and $x.ep <= .before)))
            | $m.id) as $i (.; .[$i] = true) end;
 '
 
@@ -793,7 +798,7 @@ open_items() {
       | . + {lane: item_lane($fm)}
       | select($lane == "" or (lanes_of | index($lane)))
       | (if ((.to // "") | startswith("@")) then
-           ([lane_pm_of, $pm, ([lanes_of[] | $peerpm[.] // empty] | first // ""), ($peerpm[""] // ""), "(no PM)"]
+           ([role_holder, lane_pm_of, $pm, ([lanes_of[] | $peerpm[.] // empty] | first // ""), ($peerpm[""] // ""), "(no PM)"]
             | map(select(. != "")) | first)
          else .to end) as $o
       | . + {owner: $o,
@@ -854,7 +859,7 @@ render_packets() {
     elif ((n <= 3)); then printf -- '    ---\n'; render_body "$BUS/msg/$id.md" "$id"
     else printf '    (body suppressed — agent-bus show %s)\n' "$id"; fi
     RENDERED_IDS=$(jq -c --arg id "$id" '. + [$id]' <<<"$RENDERED_IDS")
-  done < <(jq -r "$JQ_PROOF"'def clean: tostring | gsub("[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]"; "");
+  done < <(jq -r "$JQ_PROOF"'def clean: tostring | gsub("[\r\n]+"; " ") | gsub("[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]"; "");
     [.id, .from, .state, (.epoch // 0), (.branch // "-"), (.subject // ""),
      ((.touched // []) | join(", ")), (.own // false), (.from_pm // false),
      (.re // ""), (.close // ""), (.user // false), ([proof_line] | first // ""), (.sha // "")] | map(clean) | join("\u001f")')
@@ -1890,6 +1895,7 @@ cmd_post() {
   local bytes; bytes=$(printf '%s' "$body" | wc -c | tr -d ' ')
   ((bytes <= 65536)) || die "post: body is $bytes bytes (max 65536) — link or trim it"
   [ -n "$subject" ] || subject=$(printf '%s' "$body" | sed -n '1{s/^#\{1,\} *//;s/\r$//;p;}' | cut -c1-120)
+  subject=$(printf '%s' "$subject" | tr '\r\n' '  ' | sed 's/  */ /g;s/^ //;s/ $//')
 
   # A lane taken from a ticket key also travels as an external reference.
   local ref=''
@@ -3935,9 +3941,11 @@ cmd_proof() {
 
 cmd_claim() {
   [ $# -ge 1 ] || die "claim: needs one or more paths"
-  local p np h
+  local p np h cf
   for p in "$@"; do
     np=$(normalize_path "$p")
+    cf=$(claim_file "$np")
+    bus_lock "$LEDGER" 10
     h=$(claim_holder "$np")
     # A claim left by a seat that has ended blocks nobody: people had to
     # release --force files a restarted agent still held.
@@ -3946,16 +3954,18 @@ cmd_claim() {
       h=''
     fi
     if [ -n "$h" ]; then
+      bus_unlock "$LEDGER"
       printf 'CONTESTED %s — held by %s (%s ago)\n' "$np" "${h%% *}" "$(age "${h##* }")" >&2
       continue
     fi
-    local cf; cf=$(claim_file "$np")
     jq -nc --arg addr "$ADDR" --arg repo "$REPO" --arg repo_id "$REPO_ID" --arg path "$np" \
       --arg branch "$BRANCH" --argjson epoch "$(now_epoch)" \
-      '{addr:$addr,repo:$repo,repo_id:$repo_id,path:$path,branch:$branch,epoch:$epoch}' >"$cf.tmp" \
-      && mv "$cf.tmp" "$cf"
-    ledger_append "$(jq -nc --arg addr "$ADDR" --arg repo "$REPO" --arg repo_id "$REPO_ID" --arg path "$np" \
-      --argjson epoch "$(now_epoch)" '{kind:"claim",addr:$addr,repo:$repo,repo_id:$repo_id,path:$path,epoch:$epoch}')"
+      '{addr:$addr,repo:$repo,repo_id:$repo_id,path:$path,branch:$branch,epoch:$epoch}' >"$cf.tmp.$$" \
+      && mv "$cf.tmp.$$" "$cf"
+    printf '%s\n' "$(jq -nc --arg addr "$ADDR" --arg repo "$REPO" --arg repo_id "$REPO_ID" --arg path "$np" \
+      --argjson epoch "$(now_epoch)" '{kind:"claim",addr:$addr,repo:$repo,repo_id:$repo_id,path:$path,epoch:$epoch}')" >>"$LEDGER"
+    LEDGER_DIRTY=1
+    bus_unlock "$LEDGER"
     printf 'claimed %s\n' "$np"
   done
 }
@@ -4646,16 +4656,22 @@ cmd_gc() {
   bus_lock "$LEDGER" 30
   # Recompute under the lock: an item may have been posted or closed since.
   open=$(jq -nRc "$JQ_OPEN_IDS" "$LEDGER")
+  local kept
+  kept=$(jq -nRc --argjson cut "$cut" --argjson open "$open" '[inputs | fromjson? // empty] as $L
+    | (reduce ($L[] | select(.kind == "msg" and ((.epoch | type) != "number" or .epoch >= $cut or $open[.id // ""])) | .id) as $id ({}; .[$id] = true)) as $k0
+    | reduce ($L[] | select(.kind == "msg" and (.close // null) != null and $k0[.re // ""]) | .id) as $id ($k0; .[$id] = true)' "$LEDGER")
   # Lane and file rows stay too: they are few, and they carry lane state
   # (parked, titles, sweeps) that must outlive the 14-day window.
   local old='(fromjson? // {}) as $j | ($j.epoch | type) == "number" and $j.epoch < $cut
              and (($j.kind == "msg" and $open[$j.id // ""]) | not)
+             and (($j.kind == "resolve" and $kept[$j.msg // ""]) | not)
+             and (($j.kind == "msg" and ($j.close // null) != null and $kept[$j.re // ""]) | not)
              and ($j.kind != "lane" and $j.kind != "file" and $j.kind != "decision")'
-  jq -rR --argjson cut "$cut" --argjson open "$open" ". as \$raw | select($old) | \$raw" \
+  jq -rR --argjson cut "$cut" --argjson open "$open" --argjson kept "$kept" ". as \$raw | select($old) | \$raw" \
     "$LEDGER" >"$LEDGER.drop" 2>/dev/null || : >"$LEDGER.drop"
   n_rot=$(grep -c . "$LEDGER.drop" 2>/dev/null || true)
   if ((n_rot > 0)); then
-    jq -rR --argjson cut "$cut" --argjson open "$open" ". as \$raw | select(($old) | not) | \$raw" \
+    jq -rR --argjson cut "$cut" --argjson open "$open" --argjson kept "$kept" ". as \$raw | select(($old) | not) | \$raw" \
       "$LEDGER" >"$LEDGER.keep" && cat "$LEDGER.drop" >>"$BUS/ledger.archive.jsonl" && mv "$LEDGER.keep" "$LEDGER"
   fi
   rm -f "$LEDGER.drop" "$LEDGER.keep"

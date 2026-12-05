@@ -1,0 +1,11 @@
+{
+  "name": "agent-bus-pi",
+  "version": "0.7.0",
+  "type": "module",
+  "pi": { "extensions": ["./index.ts"] },
+  "devDependencies": {
+    "@earendil-works/pi-coding-agent": "^1.8",
+    "@types/node": "latest",
+    "typescript": "latest"
+  }
+}

@@ -139,6 +139,38 @@ OpenCode needs a tool-capable model (`E2E_OPENCODE_MODEL`, default
 claude 2.1.278 · opencode 2.0.8. Claude.app T2 passed in 3s (socket);
 `opencode` TUI T2 passed in 4s (`session.synthetic({resume:true})`).
 
+## T6 — Pi
+
+The suite runs the extension against the real CLI with a stand-in Pi. This
+checks what it can't: Pi loads the extension, the messages reach the model,
+and session switches keep one seat per session.
+
+1. `agent-bus hooks --pi`, start `pi` in a worktree. `agent-bus doctor`:
+   `pi ok (extension)`; the target listed with `hooks firing`.
+2. **Startup:** an `agent-bus` message shows in the transcript before the
+   first prompt.
+3. **Prompt:** from the sender, `post --to <pi seat> --state question`, then
+   prompt Pi "what's waiting for you?". It answers from the packet.
+4. **Idle wake:** leave Pi idle, post a `handoff`. Within ~15s an
+   `agent-bus-wake` message starts a turn on its own.
+5. **Shell seat:** in Pi, `agent-bus whoami` names the same seat as `doctor`.
+6. **`/reload`:** the seat and its claims stay; an idle wake still works.
+7. **`/new`, `/resume`, `/fork`:** each lands on the new session's seat; the
+   old seat's claims are released.
+8. **Exit** (Ctrl-D): the seat's claims and PM role are released.
+9. **Two Pi sessions in one worktree:** two seats; a post to each reaches only
+   that one.
+
+### Pi 1.8.0 — 2026-12-05
+
+Real Pi on gpt-6.1-sol, throwaway bus, checkout extension only. RPC mode:
+startup digest, prompt digest (model quoted the packet), shell seat, idle wake
+in 14s with a bus reply, `/new`, `/resume`, `/fork`, two sessions in one
+worktree, exit: all passed. Interactive TUI: `/reload` kept the seat and its
+claim, an idle wake 12s later replied and closed as the Pi seat, Ctrl-D
+released the claim. Found and fixed: a Pi started from a Claude shell ran its
+commands as a Claude seat.
+
 ## T3 — Claude to idle Codex Desktop and back
 
 1. Run both automated suites. From a dedicated Codex Desktop chat, explicitly

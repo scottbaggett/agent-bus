@@ -37,8 +37,11 @@ while [ $# -gt 0 ]; do
   shift
 done
 
-# Hosts on this machine, as install-hooks.sh flags.
+# Hosts on this machine, as install-hooks.sh flags. The installed
+# install-hooks.sh detects them (--detect); a version from before that flag
+# gets this fallback, which names every host so uninstall misses none.
 host_flags() {
+  "$SHARE/current/install-hooks.sh" --detect 2>/dev/null && return 0
   local f=''
   { [ -d "${CLAUDE_CONFIG_DIR:-$HOME/.claude}" ] || command -v claude >/dev/null 2>&1; } && f="$f --claude"
   { [ -d "$HOME/.config/opencode" ] || command -v opencode >/dev/null 2>&1; } && f="$f --opencode"
@@ -125,7 +128,7 @@ if ((hooks)); then
     # shellcheck disable=SC2086
     "$SHARE/current/install-hooks.sh" $flags
   else
-    say "no Claude Code, OpenCode or Codex found; install one, then run: agent-bus hooks"
+    say "no Claude Code, OpenCode, Codex, Antigravity or Pi found; install one, then run: agent-bus hooks"
   fi
   command -v python3 >/dev/null 2>&1 || say "note: Codex support needs python3"
 fi

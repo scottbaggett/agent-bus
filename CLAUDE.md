@@ -73,12 +73,13 @@ Rules:
 | `tui/` | `agent-bus tui` (Go, Bubble Tea): reads `snapshot` and the ledger, acts through the CLI |
 | `.github/workflows/tui-release.yml` | Attaches TUI binaries to each release for the curl installer |
 | `install.sh` | One-line installer, update and uninstall (`curl … \| bash`) |
-| `install-hooks.sh` | Wires hosts: Claude hooks, OpenCode plugin, Codex hooks, skills (`agent-bus hooks`) |
+| `install-hooks.sh` | Wires hosts: Claude hooks, OpenCode plugin, Codex hooks, Antigravity plugin, Pi extension, skills (`agent-bus hooks`) |
 | `packaging/homebrew/` | Homebrew formula, copied to the tap at each release |
 | `lib/codex_hook.py` | Codex session registration and cleanup |
 | `plugins/agent-bus/` | OpenCode plugin |
+| `plugins/agent-bus-pi/` | Pi extension |
 | `PROTOCOL.md` | Full protocol |
-| `docs/hosts.md` | Per-host setup, delivery and caveats (Claude, OpenCode, Codex, Grok) |
+| `docs/hosts.md` | Per-host setup, delivery and caveats (Claude, OpenCode, Codex, Antigravity, Pi, Grok) |
 | `skills/agent-bus/SKILL.md` | The `/agent-bus` skill, linked into each host by the installer |
 | `skills/handoff/SKILL.md` | Old skill name; points at `/agent-bus` |
 | `test/agent-bus.test.sh` | Tests |
@@ -87,4 +88,5 @@ Rules:
 | `test/retire.test.sh` | The reaper (`retire`): finished idle builders, dirty/unpushed kept, stacks, dry run |
 | `test/peers.test.sh` | Two Macs end to end (fake ssh between two buses): delivery, replies, heirs, names, @pm, triage, watch, closes |
 | `test/proof.test.sh` | Review proof tests (`proof run/add`, `post --proof`, stale and failing flags) |
+| `test/pi-extension.driver.mjs` | Runs the Pi extension against the real CLI with a stand-in Pi (used by `agent-bus.test.sh`) |
 | `test/MANUAL.md` | Manual per-host delivery plan (hooks fire, digest reaches the model, wake) |

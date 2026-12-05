@@ -380,10 +380,10 @@ unmatched lanes fall under their repo:
 ## Delivery
 
 - **Digest.** Claude's `SessionStart` and `UserPromptSubmit` hooks, and the
-  OpenCode plugin at session start and before each prompt, run `agent-bus
-  digest`. Unread packets this seat **owns** are injected into the model's
-  context and marked read. Both hosts inject hook output, so a digest is a
-  delivery. Broadcasts never enter the digest: they are context, read with
+  OpenCode plugin, Antigravity plugin and Pi extension at session start and
+  before each prompt, run `agent-bus digest`. Unread packets this seat
+  **owns** are injected into the model's context and marked read. Every one of
+  these hosts injects the output, so a digest is a delivery. Broadcasts never enter the digest: they are context, read with
   `agent-bus read`.
 - **Wake.** Only a packet's owners are woken; a broadcast wakes nobody.
   - Claude: `post` writes a short frame to the owner's inbox socket, which
@@ -578,8 +578,9 @@ this seat claims or has changed; `agent-bus claims` lists them all.
 
 `agent-bus offboard` drops this seat's PM role and claims and lists the open
 items it still owns. It does not close them: where the work goes is a judgement,
-so hand each one on or close it. Claude runs `offboard` at `SessionEnd` and the
-OpenCode plugin runs it when a session is deleted.
+so hand each one on or close it. Claude runs `offboard` at `SessionEnd`, the
+OpenCode plugin when a session is deleted, and the Pi extension when a session
+quits or is switched away from (not on `/reload`).
 
 ## What a good packet contains
 

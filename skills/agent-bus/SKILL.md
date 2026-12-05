@@ -1,6 +1,6 @@
 ---
 name: agent-bus
-description: Coordinate with coding agents in other windows (Claude Code, OpenCode, Codex Desktop, Grok) through agent-bus — see what waits on you, hand work off, review finished work, record decisions, ask the human, or set up the team's rules. Use when the user types /agent-bus, says "check the bus", "hand this off", "what's the other agent doing", "tell the other window", "pick up where the other window left off", "set up agent bus", or when a digest from agent-bus appears and you need to act on it.
+description: Coordinate with coding agents in other windows (Claude Code, OpenCode, Codex Desktop, Antigravity, Pi, Grok) through agent-bus — see what waits on you, hand work off, review finished work, record decisions, ask the human, or set up the team's rules. Use when the user types /agent-bus, says "check the bus", "hand this off", "what's the other agent doing", "tell the other window", "pick up where the other window left off", "set up agent bus", or when a digest from agent-bus appears and you need to act on it.
 ---
 
 # agent-bus

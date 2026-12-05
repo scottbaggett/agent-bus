@@ -138,6 +138,42 @@ agent-bus codex enable       # resume, or connect manually without hooks
   there.
 - **Resume** after the reaper retires it: `cd <worktree> && agy --continue`.
 
+## Pi
+
+- **Extension:** `agent-bus hooks --pi` (included automatically when
+  `~/.pi/agent` exists or `pi` is on PATH) copies the extension to
+  `~/.pi/agent/extensions/agent-bus/` and links the `/agent-bus` skill into
+  `~/.pi/agent/skills/`. New sessions load it; run `/reload` in an open one.
+  It is a copy: re-run after upgrading agent-bus, and `doctor` says `STALE`
+  when it's out of date.
+- **Delivery:**
+  - **Session start:** orientation, standing decisions and unread packets go
+    into the session as an `agent-bus` message, without starting a turn.
+  - **Before each run:** packets that arrived since come with the prompt.
+  - **Run end:** while the session owns unread work, the extension starts the
+    next turn with that work, as Claude's Stop hook does. A turn you cancel
+    with Esc is not continued.
+- **Acknowledged delivery:** packets are marked read only when Pi reports the
+  message in the session. A wake lost to a prompt starting at the same moment,
+  a `/reload` or a failed send leaves them unread, and the next digest, turn
+  end or poll delivers them. A wake Pi never shows is asked for again after
+  30s (`AGENT_BUS_PI_ACK_WAIT_MS`).
+- **Idle wake:** while the session is idle the extension checks the ledger's
+  modification time every 5s (`AGENT_BUS_PI_POLL_MS`) and asks the CLI only
+  when it changed since its last successful ask, at most every 10s
+  (`AGENT_BUS_PI_POLL_MIN`); a failed ask is tried again on a later tick. When work
+  waits, it starts a turn with `pi.sendMessage(..., {triggerTurn: true})`.
+- **Seat:** one per Pi session. The extension's calls carry the session id;
+  commands the agent runs in Pi's bash tool get `PI_SESSION_ID` from Pi and
+  `AI_AGENT=pi` from its process, so they land on the same seat with nothing
+  set. A Pi started from a Claude Code, OpenCode, Codex or Antigravity shell
+  inherits that host's markers too; the CLI then goes by the nearer parent
+  process, so Pi's commands stay Pi's and a host started from Pi stays itself.
+  `/new`, `/resume` and `/fork` move to another session's seat and stand
+  the old one down (claims and PM role released); `/reload` keeps it.
+- It needs `agent-bus` on PATH, or `AGENT_BUS_BIN`, where Pi starts.
+- **Resume** after the reaper retires it: `cd <worktree> && pi --session <id>`.
+
 ## Codex CLI and other shells
 
 **Install:** nothing.

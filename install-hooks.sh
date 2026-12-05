@@ -192,6 +192,14 @@ install_antigravity() {
       PreInvocation: [{type: "command", command: $p, timeout: 20}],
       Stop: [{type: "command", command: $t, timeout: 20}]
     }}' >"$dest/hooks.json"
+  # The waker sidecar: run by the app, it wakes idle conversations with
+  # agentapi send-message when a packet waits for them.
+  mkdir -p "$dest/sidecars/waker"
+  jq -n --arg c "PATH=$(sq "$p") exec $(sq "$BIN") antigravity-waker" '{
+    command: "/bin/sh", args: ["-c", $c], restart_policy: "always",
+    display_name: "agent-bus waker",
+    description: "Wakes an idle conversation when an agent-bus packet waits for it (agentapi send-message).",
+    agent_permissions: {allows_user_interactions: false}}' >"$dest/sidecars/waker/sidecar.json"
   echo "antigravity: installed ($dest) — new conversations pick it up"
 }
 

@@ -3384,6 +3384,61 @@ stacks_to_retire() { # take|keep
   return 0
 }
 
+# Unread packets owed to each live Antigravity conversation, as
+# "conversation<TAB>id<TAB>state<TAB>epoch" lines: what its own digest would
+# show, cut to what may wake a seat under the team rules (work items and
+# answers always; fyi and done by fyi_wake).
+antigravity_pending() {
+  local rows conv row fw
+  fw=$(policy_get fyi_wake)
+  rows=$(seat_rows | jq -c --argjson cut "$(( $(now_epoch) - SEAT_TTL ))" --argjson codex_cut "$(codex_idle_cut)" "$JQ_SEAT_LIVE"'
+    select((.tool // "") == "antigravity" and ((.session // "local") | test("^[0-9a-f-]{16,}$")) and buslive($cut; $codex_cut))' \
+    | jq -sc 'group_by(.session) | map(sort_by(-(.epoch // 0)) | .[0]) | .[]')
+  while IFS= read -r row; do
+    [ -n "$row" ] || continue
+    conv=$(jq -r .session <<<"$row")
+    ( cd "$(jq -r '.cwd // "/"' <<<"$row")" 2>/dev/null || exit 0
+      export AGENT_BUS_TOOL=antigravity AGENT_BUS_SESSION="$conv" AGENT_BUS_WT="$(jq -r '.wt // ""' <<<"$row")"
+      unset AGENT_BUS_REPO_ID; resolve_identity
+      select_packets owned | jq -r --arg conv "$conv" --arg fw "$fw" '
+        select((.state | IN("needs-review", "blocked", "handoff", "question")) or ((.re // null) != null) or $fw == "on"
+               or ($fw == "named" and ((.to // "") | test("^[^@][^/]*/.+[.][0-9a-f]{4}$"))))
+        | [$conv, .id, .state, (.epoch // 0 | tostring)] | join("\t")' ) || true
+  done <<<"$rows"
+  return 0
+}
+
+cmd_antigravity_waker() {
+  local once=0; [ "${1:-}" = --once ] && once=1
+  local exe="${AGENT_BUS_AGENTAPI:-${ANTIGRAVITY_AGENTAPI_EXE:-}}"
+  [ -n "$exe" ] || exe=$(command -v agentapi 2>/dev/null || true)
+  [ -n "$exe" ] || die "antigravity-waker: no agentapi here (Antigravity runs this as a plugin sidecar)"
+  local sent="$BUS/state/antigravity-woken.json" last='' m now t conv id st ep
+  local after="${AGENT_BUS_ANTIGRAVITY_WAKE_AFTER:-15}" every="${AGENT_BUS_ANTIGRAVITY_WAKER_EVERY:-3}" tick=0
+  mkdir -p "$BUS/state"; [ -f "$sent" ] || echo '{}' >"$sent"
+  while :; do
+    m=$(stat -c %Y "$LEDGER" 2>/dev/null || stat -f %m "$LEDGER" 2>/dev/null || echo 0)
+    # On a ledger change, and every 30s (a packet waits out the hooks' head
+    # start without the ledger changing again).
+    if ((once)) || [ "$m" != "$last" ] || (( tick * every >= 30 )); then
+      last=$m; tick=0; now=$(now_epoch)
+      while IFS=$'\t' read -r conv id st ep; do
+        [ -n "$id" ] || continue
+        (( now - ${ep:-0} >= after )) || continue        # the hooks get the first chance
+        jq -e --arg id "$id" 'has($id)' "$sent" >/dev/null 2>&1 && continue
+        if "$exe" agentapi send-message --title "agent-bus" "$conv" \
+             "agent-bus: packet $id [$st] waits for you. Run: agent-bus read" >/dev/null 2>&1; then
+          t=$(mktemp "$sent.XXXXXX") && jq -c --arg id "$id" --argjson now "$now" '
+            .[$id] = $now | to_entries | sort_by(.value) | .[-500:] | from_entries' "$sent" >"$t" && mv "$t" "$sent"
+          printf 'woke %s for %s\n' "$conv" "$id"
+        fi
+      done < <(antigravity_pending)
+    fi
+    ((once)) && return 0
+    sleep "$every"; tick=$((tick + 1))
+  done
+}
+
 resume_hint() { # seat-row
   local sess cwd; sess=$(jq -r '.session // ""' <<<"$1"); cwd=$(jq -r '.cwd // ""' <<<"$1")
   case "$(jq -r '.tool // ""' <<<"$1")" in
@@ -4891,6 +4946,13 @@ cmd_help() {
 # --------------------------------------------------------------------- main
 
 cmd="${1:-help}"; shift || true
+# Antigravity's waker sidecar runs inside the app, where agentapi (and the
+# app's local credentials) already are; nothing is stored or read from another
+# process. It wakes idle conversations: `agentapi send-message <conversation>`.
+if [ "$cmd" = antigravity-waker ]; then
+  resolve_identity
+  cmd_antigravity_waker "$@"; exit 0
+fi
 # Antigravity plugin hooks (SessionStart, PreInvocation, Stop): the event's
 # JSON arrives on stdin with the agent's cwd; the reply goes back in
 # Antigravity's shape. A bus failure never breaks the agent's turn.

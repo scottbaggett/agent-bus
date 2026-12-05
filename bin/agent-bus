@@ -3441,6 +3441,11 @@ watch_repo() {
 GLAB_BIN="${AGENT_BUS_GLAB:-glab}"
 GH_BIN="${AGENT_BUS_GH:-gh}"
 DOCKER_BIN="${AGENT_BUS_DOCKER:-docker}"
+# timeout(1) is GNU coreutils; macOS has none. perl's alarm survives exec.
+with_timeout() { # seconds cmd...
+  local s="$1"; shift
+  if command -v timeout >/dev/null 2>&1; then timeout "$s" "$@"; else perl -e 'alarm shift; exec @ARGV or exit 127' "$s" "$@"; fi
+}
 
 # merged | closed | open | unknown for the branch's MR (GitLab) or PR (GitHub);
 # a branch already in the trunk counts as merged. Cached 10 minutes.
@@ -3454,10 +3459,10 @@ branch_review_state() { # cwd branch
     # Every review for the branch, any state (`mr view <branch>` finds only
     # open ones). An open one wins: the work isn't finished.
     case "$url" in
-      *github.com*) st=$( cd "$cwd" && timeout 15 "$GH_BIN" pr list --head "$b" --state all --json state 2>/dev/null \
+      *github.com*) st=$( cd "$cwd" && with_timeout 15 "$GH_BIN" pr list --head "$b" --state all --json state 2>/dev/null \
                           | jq -r 'map(.state | ascii_downcase) | if index("open") then "open" elif index("merged") then "merged"
                                    elif index("closed") then "closed" else empty end' 2>/dev/null || true) ;;
-      *) st=$( cd "$cwd" && timeout 15 "$GLAB_BIN" mr list --source-branch "$b" --all --output json 2>/dev/null \
+      *) st=$( cd "$cwd" && with_timeout 15 "$GLAB_BIN" mr list --source-branch "$b" --all --output json 2>/dev/null \
                  | jq -r 'map(.state) | if index("opened") then "open" elif index("merged") then "merged"
                           elif index("closed") then "closed" else empty end' 2>/dev/null || true) ;;
     esac

@@ -179,6 +179,12 @@ codex_idle_cut() { printf '%s' "$(( $(now_epoch) - CODEX_MAX_IDLE_TTL ))"; }
 
 resolve_identity() {
   TOOL="${AGENT_BUS_TOOL:-}"
+  # Both Claude's and Pi's markers: one host was started from the other's
+  # shell and passed its markers on. The nearer host process runs this command.
+  if [ -z "$TOOL" ] && [ -n "${CLAUDECODE:-}" ] \
+     && { [ -n "${PI_SESSION_ID:-}" ] || [ "${AI_AGENT:-}" = pi ] || [ "${PI_CODING_AGENT:-}" = true ]; }; then
+    TOOL=$(nearest_host claude pi)
+  fi
   if [ -z "$TOOL" ]; then
     if [ -n "${CLAUDECODE:-}" ]; then TOOL=claude
     elif [ -n "${OPENCODE:-}${OPENCODE_SESSION_ID:-}" ]; then TOOL=opencode
@@ -269,6 +275,16 @@ ancestor_tool() {
     p=$(ps -o ppid= -p "$p" 2>/dev/null | tr -d ' ')
   done
   echo shell
+}
+# The first of the named hosts among this command's ancestors, by process name.
+nearest_host() {
+  local p=$PPID i c h
+  for i in 1 2 3 4 5 6 7 8 9 10 11 12; do
+    case "$p" in ''|*[!0-9]*|0|1) break ;; esac
+    c=$(ps -o comm= -p "$p" 2>/dev/null) || break
+    for h in "$@"; do [ "${c##*/}" = "$h" ] && { echo "$h"; return 0; }; done
+    p=$(ps -o ppid= -p "$p" 2>/dev/null | tr -d ' ')
+  done
 }
 # The process name a host's agent runs as.
 tool_proc() { case "$1" in antigravity) echo agy ;; *) echo "$1" ;; esac; }

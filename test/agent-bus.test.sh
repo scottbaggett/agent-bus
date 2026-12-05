@@ -935,6 +935,15 @@ if command -v node >/dev/null 2>&1 && node -e 'process.exit(+process.versions.no
   sh_seat=$(env -u AGENT_BUS_TOOL -u AGENT_BUS_SESSION AI_AGENT=pi PI_CODING_AGENT=true PI_SESSION_ID=pi-sess-1 AGENT_BUS_WT=wpi "$BIN" whoami | awk '/^seat/{print $2}')
   assert_eq "a command run in Pi's bash tool is its session's seat" "$PIS" "$sh_seat"
   assert_eq "found by AI_AGENT alone too" "pi/wpi" "$(env -u AGENT_BUS_TOOL -u AGENT_BUS_SESSION AI_AGENT=pi AGENT_BUS_WT=wpi "$BIN" whoami | awk '/^seat/{print $2}')"
+  # Pi started from a Claude shell carries CLAUDECODE too: the nearer host wins.
+  if command -v cc >/dev/null 2>&1; then
+    HX=$(mktemp -d); printf '#include <stdlib.h>\nint main(int c,char**v){return system(v[1])==0?0:1;}\n' >"$HX/h.c"
+    cc -o "$HX/pi" "$HX/h.c" && cp "$HX/pi" "$HX/claude"
+    both="env -u AGENT_BUS_TOOL -u AGENT_BUS_SESSION CLAUDECODE=1 CLAUDE_CODE_SESSION_ID=cl-1 AI_AGENT=pi PI_SESSION_ID=pi-sess-1 AGENT_BUS_WT=wpi \"$BIN\" whoami"
+    assert_eq "under Pi started from a Claude shell, a command is Pi's seat" "$PIS" "$("$HX/pi" "$both" | awk '/^seat/{print $2}')"
+    assert_eq "under Claude started from a Pi shell, it is Claude's" "claude/wpi" "$("$HX/claude" "$both" | awk '/^seat/{print $2}' | cut -d. -f1)"
+    rm -rf "$HX"
+  fi
   topi() { printf 'sh AGENT_BUS_SESSION=o3 AGENT_BUS_TOOL=claude AGENT_BUS_WT=wx %q post --to %q %s\n' "$BIN" "$PIS" "$1"; }
   out=$( { echo start; topi "--state question -m '# hello pi'"; echo before; echo settled
            topi "--state handoff -m '# while idle'"; echo "wait 1200"; echo before-wake; echo settled; echo "shutdown reload"; } | pidrive pi-sess-1)

@@ -161,6 +161,16 @@ and session switches keep one seat per session.
 9. **Two Pi sessions in one worktree:** two seats; a post to each reaches only
    that one.
 
+### Pi 1.8.0 — 2026-12-05
+
+Real Pi on gpt-6.1-sol, throwaway bus, checkout extension only. RPC mode:
+startup digest, prompt digest (model quoted the packet), shell seat, idle wake
+in 14s with a bus reply, `/new`, `/resume`, `/fork`, two sessions in one
+worktree, exit: all passed. Interactive TUI: `/reload` kept the seat and its
+claim, an idle wake 12s later replied and closed as the Pi seat, Ctrl-D
+released the claim. Found and fixed: a Pi started from a Claude shell ran its
+commands as a Claude seat.
+
 ## T3 — Claude to idle Codex Desktop and back
 
 1. Run both automated suites. From a dedicated Codex Desktop chat, explicitly

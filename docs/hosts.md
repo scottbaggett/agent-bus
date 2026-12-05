@@ -160,7 +160,9 @@ agent-bus codex enable       # resume, or connect manually without hooks
 - **Seat:** one per Pi session. The extension's calls carry the session id;
   commands the agent runs in Pi's bash tool get `PI_SESSION_ID` from Pi and
   `AI_AGENT=pi` from its process, so they land on the same seat with nothing
-  set. `/new`, `/resume` and `/fork` move to another session's seat and stand
+  set. A Pi started from a Claude Code shell inherits Claude's markers too;
+  the CLI then goes by the nearer parent process, so its commands stay Pi's.
+  `/new`, `/resume` and `/fork` move to another session's seat and stand
   the old one down (claims and PM role released); `/reload` keeps it.
 - It needs `agent-bus` on PATH, or `AGENT_BUS_BIN`, where Pi starts.
 - **Resume** after the reaper retires it: `cd <worktree> && pi --session <id>`.

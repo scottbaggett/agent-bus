@@ -130,5 +130,55 @@ assert_eq "with the extension in place" yes "$([ -f "$HOME/.pi/agent/extensions/
 assert_eq "a release uninstall removes it" "no no" \
   "$([ -e "$HOME/.pi/agent/extensions/agent-bus" ] && echo yes || echo no) $([ -e "$HOME/.pi/agent/skills/agent-bus" ] && echo yes || echo no)"
 
+# F04: invalid JSON leaves settings and existing plugins untouched; exact plugin match.
+F04="$T/f04"; mkdir -p "$F04/.config/opencode/plugins/agent-bus" "$F04/.claude"
+bad_oc=$'{\n  // jsonc comment\n  "plugin": []\n}'
+printf '%s\n' "$bad_oc" >"$F04/.config/opencode/opencode.json"
+echo '// existing plugin' >"$F04/.config/opencode/plugins/agent-bus/index.ts"
+HOME="$F04" "$ROOT/install-hooks.sh" --opencode >/dev/null 2>&1 && bad "F04: opencode refuses bad JSON" "exit 0" || ok "F04: opencode refuses bad JSON"
+assert_eq "F04: bad opencode.json left intact" "$bad_oc" "$(cat "$F04/.config/opencode/opencode.json")"
+assert_eq "F04: existing opencode plugin kept on failed install" "// existing plugin" "$(cat "$F04/.config/opencode/plugins/agent-bus/index.ts")"
+: >"$F04/.claude/settings.json"
+HOME="$F04" "$ROOT/install-hooks.sh" --claude >/dev/null
+assert_eq "F04: empty 0-byte config treated as {}" 6 "$(jq '[.hooks[][].hooks[].command] | length' "$F04/.claude/settings.json")"
+printf '{"plugin":["./plugins/agent-bus-extra","./plugins/agent-bus.ts"]}\n' >"$F04/.config/opencode/opencode.json"
+printf '{bad json\n' >"$F04/.claude/settings.json"
+HOME="$F04" "$ROOT/install-hooks.sh" --claude --opencode >/dev/null 2>&1 && bad "F04: bad claude config exits non-zero" "exit 0" || ok "F04: bad claude config exits non-zero"
+assert_eq "F04: bad claude config still lets opencode install and keeps ./plugins/agent-bus-extra" \
+  '["./plugins/agent-bus-extra","./plugins/agent-bus"]' "$(jq -c .plugin "$F04/.config/opencode/opencode.json")"
+HOME="$F04" "$ROOT/install-hooks.sh" --opencode --uninstall >/dev/null
+assert_eq "F04: uninstall keeps ./plugins/agent-bus-extra" '["./plugins/agent-bus-extra"]' "$(jq -c .plugin "$F04/.config/opencode/opencode.json")"
+
+# F11: replacing mode-0600 settings preserves 0600 (including through symlinks).
+F11="$T/f11"; mkdir -p "$F11/.claude" "$F11/.config/opencode" "$F11/.codex" "$F11/dot" "$F11/sym"
+for f in "$F11/.claude/settings.json" "$F11/.config/opencode/opencode.json" "$F11/.codex/hooks.json" "$F11/dot/settings.json"; do
+  printf '{}\n' >"$f"; chmod 600 "$f"
+done
+ln -s "$F11/dot/settings.json" "$F11/sym/settings.json"
+(umask 022; HOME="$F11" CODEX_HOME="$F11/.codex" "$ROOT/install-hooks.sh" --claude --opencode --codex >/dev/null
+ HOME="$F11" CLAUDE_CONFIG_DIR="$F11/sym" "$ROOT/install-hooks.sh" --claude >/dev/null)
+assert_eq "F11: claude/opencode/codex/symlink keep mode 600" "4 yes" \
+  "$(find "$F11/.claude/settings.json" "$F11/.config/opencode/opencode.json" "$F11/.codex/hooks.json" "$F11/dot/settings.json" -perm 600 | wc -l | tr -d ' ') $([ -L "$F11/sym/settings.json" ] && echo yes || echo no)"
+
+# F19: unrelated skill symlinks stay untouched; dangling links into deleted worktrees are replaced.
+F19="$T/f19"; mkdir -p "$F19/.claude/skills" "$F19/custom"
+ln -s "$F19/custom" "$F19/.claude/skills/agent-bus"
+HOME="$F19" "$ROOT/install-hooks.sh" --claude >/dev/null 2>&1
+assert_eq "F19: unrelated symlink kept on install" "$F19/custom" "$(readlink "$F19/.claude/skills/agent-bus")"
+HOME="$F19" "$ROOT/install-hooks.sh" --claude --uninstall >/dev/null 2>&1
+assert_eq "F19: unrelated symlink kept on uninstall" "$F19/custom" "$(readlink "$F19/.claude/skills/agent-bus" 2>/dev/null || echo missing)"
+ln -sfn "$F19/deleted-wt/skills/agent-bus" "$F19/.claude/skills/agent-bus"
+HOME="$F19" "$ROOT/install-hooks.sh" --claude >/dev/null 2>&1
+assert_eq "F19: dangling link into deleted dir is replaced" "$ROOT/skills/agent-bus" "$(readlink "$F19/.claude/skills/agent-bus")"
+
+# F10: spaces in executable path and CLAUDE_CONFIG_DIR work without splitting.
+F10="$T/f10"; mkdir -p "$F10/my bin" "$F10/cfg with space"
+printf '#!/bin/sh\nprintf "%%s\\n" "$*" >"%s/ran.txt"\n' "$F10" >"$F10/my bin/agent-bus"
+chmod +x "$F10/my bin/agent-bus"
+HOME="$F10" CLAUDE_CONFIG_DIR="$F10/cfg with space" AGENT_BUS_BIN="$F10/my bin/agent-bus" "$ROOT/install-hooks.sh" --claude >/dev/null
+/bin/sh -c "$(jq -r '.hooks.SessionStart[0].hooks[0].command' "$F10/cfg with space/settings.json")"
+assert_eq "F10: claude hook runs binary whose path has spaces" "digest" "$(cat "$F10/ran.txt" 2>/dev/null || echo missing)"
+assert_eq "F10: skill lands in spaced config dir" "$ROOT/skills/agent-bus" "$(readlink "$F10/cfg with space/skills/agent-bus" 2>/dev/null || echo missing)"
+
 printf '\n%d passed, %d failed\n' "$pass" "$fail"
 ((fail == 0))

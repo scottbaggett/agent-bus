@@ -14,13 +14,15 @@ set -euo pipefail
 MARKER='# agent-bus-managed'
 CODEX_MARKER='# agent-bus-codex-managed'
 ROOT="$(cd "$(dirname "$0")" && pwd)"
+SHARE="${AGENT_BUS_INSTALL_DIR:-$HOME/.local/share/agent-bus}"
+SHARE="${SHARE%/}"
 # Hooks and skills must outlive an upgrade: when this copy is the installer's
 # current version, or a Homebrew keg, point them at the stable path instead.
 stable_root() {
-  local real share="${AGENT_BUS_INSTALL_DIR:-$HOME/.local/share/agent-bus}"
+  local real
   real=$(cd "$ROOT" && pwd -P)
-  if [ -d "$share/current" ] && [ "$(cd "$share/current" && pwd -P)" = "$real" ]; then
-    printf '%s' "$share/current"
+  if [ -d "$SHARE/current" ] && [ "$(cd "$SHARE/current" && pwd -P)" = "$real" ]; then
+    printf '%s' "$SHARE/current"
   elif [[ "$real" == */Cellar/agent-bus/*/libexec ]]; then
     printf '%s' "${real%%/Cellar/*}/opt/agent-bus/libexec"
   else printf '%s' "$ROOT"; fi
@@ -68,12 +70,21 @@ done
 # Configs are often symlinks into a dotfiles repo; write through the link.
 real() { [ -L "$1" ] && python3 -c 'import os,sys;print(os.path.realpath(sys.argv[1]))' "$1" || printf '%s' "$1"; }
 backup() { [ -f "$1.agent-bus.bak" ] || cp "$1" "$1.agent-bus.bak"; }
-write_json() { jq . >"$1.tmp" && mv "$1.tmp" "$1"; }
+read_json() {
+  if [ ! -s "$1" ]; then printf '{}\n'; return 0; fi
+  jq -se 'if length == 1 and (.[0] | type == "object") then .[0] else error end' "$1" 2>/dev/null \
+    || { echo "install-hooks: $1 is not valid JSON — left untouched" >&2; return 1; }
+}
+write_json() {
+  mkdir -p "$(dirname "$1")"
+  if [ -e "$1" ]; then cp -p "$1" "$1.tmp"; fi
+  jq . >"$1.tmp" && mv -f "$1.tmp" "$1"
+}
 
 # Wrapped so a bus failure can never break the host turn. VIA=hook lets
 # `doctor` see that hooks fire; the tool pin keeps hooks and shell on one seat.
 # The marker goes last: anywhere earlier it would comment out the fallback.
-hook() { printf 'AGENT_BUS_VIA=hook AGENT_BUS_TOOL=claude %s %s %s' "$BIN" "$1" "$MARKER"; }
+hook() { local b; printf -v b %q "$BIN"; printf 'AGENT_BUS_VIA=hook AGENT_BUS_TOOL=claude %s %s %s' "$b" "$1" "$MARKER"; }
 
 strip_marked() { jq --arg m "$MARKER" '
   if .hooks then .hooks |= with_entries(
@@ -87,9 +98,10 @@ add_group() { # <event> <command>
 }
 
 install_claude() {
-  local f; mkdir -p "$(dirname "$CLAUDE_SETTINGS")"; [ -f "$CLAUDE_SETTINGS" ] || echo '{}' >"$CLAUDE_SETTINGS"
-  f=$(real "$CLAUDE_SETTINGS"); backup "$f"
-  local out; out=$(strip_marked <"$f")
+  local f out
+  f=$(real "$CLAUDE_SETTINGS")
+  out=$(read_json "$f") || return 1
+  out=$(strip_marked <<<"$out")
   if ((!uninstall)); then
     # SessionStart and UserPromptSubmit stdout is injected into the model, so
     # the digest delivers; Stop continues the seat on work it owns.
@@ -103,6 +115,7 @@ install_claude() {
     out=$(add_group Notification "$(hook "activity notify >/dev/null 2>&1 || true")" <<<"$out")
     out=$(add_group PostToolUse "[ ! -e \"\${AGENT_BUS_HOME:-\$HOME/.agents/bus}/state/waiting.\$PPID\" ] || $(hook "activity working >/dev/null 2>&1 || true")" <<<"$out")
   fi
+  [ -f "$f" ] && backup "$f"
   write_json "$f" <<<"$out"
   echo "claude:   $( ((uninstall)) && echo removed || echo installed ) ($f)"
 }
@@ -110,28 +123,30 @@ install_claude() {
 # OpenCode has no shell hooks; the plugin shells out to the same CLI. It is
 # copied as a snapshot, so re-run after upgrading agent-bus.
 install_opencode() {
-  local cfg="$OPENCODE_DIR/opencode.json" dest="$OPENCODE_DIR/plugins/agent-bus"
-  mkdir -p "$OPENCODE_DIR/plugins"
-  [ -f "$cfg" ] || echo '{}' >"$cfg"
-  cfg=$(real "$cfg"); backup "$cfg"
-  rm -rf "$dest" "$OPENCODE_DIR/plugins/agent-bus.ts"
-  if ((uninstall)); then
-    jq '.plugin = ((.plugin // []) | map(select(contains("plugins/agent-bus") | not)))' "$cfg" | write_json "$cfg"
-    echo "opencode: removed ($cfg)"; return 0
+  local cfg="$OPENCODE_DIR/opencode.json" dest="$OPENCODE_DIR/plugins/agent-bus" out
+  cfg=$(real "$cfg")
+  out=$(read_json "$cfg") || return 1
+  if ((!uninstall)); then
+    [ -f "$PLUGIN_SRC/index.ts" ] && [ -f "$PLUGIN_SRC/package.json" ] || { echo "opencode: plugin source missing in $PLUGIN_SRC" >&2; return 1; }
   fi
+  out=$(jq --argjson add "$((!uninstall))" \
+    '.plugin = (((.plugin // []) - ["./plugins/agent-bus", "./plugins/agent-bus.ts"]) + (if $add == 1 then ["./plugins/agent-bus"] else [] end))' \
+    <<<"$out")
+  [ -f "$cfg" ] && backup "$cfg"
+  write_json "$cfg" <<<"$out"
+  rm -rf "$dest" "$OPENCODE_DIR/plugins/agent-bus.ts"
+  if ((uninstall)); then echo "opencode: removed ($cfg)"; return 0; fi
   mkdir -p "$dest"
   cp "$PLUGIN_SRC/index.ts" "$PLUGIN_SRC/package.json" "$dest/"
-  jq '.plugin = (((.plugin // []) | map(select(contains("plugins/agent-bus") | not))) + ["./plugins/agent-bus"])' "$cfg" | write_json "$cfg"
   echo "opencode: installed ($dest) — restart OpenCode; config is read once at startup"
 }
 
 install_codex() {
   command -v python3 >/dev/null 2>&1 || { echo 'codex: python3 is required' >&2; return 1; }
   local f out command event timeout
-  mkdir -p "$(dirname "$CODEX_SETTINGS")"
-  [ -f "$CODEX_SETTINGS" ] || echo '{}' >"$CODEX_SETTINGS"
-  f=$(real "$CODEX_SETTINGS"); backup "$f"
-  out=$(strip_marked <"$f")
+  f=$(real "$CODEX_SETTINGS")
+  out=$(read_json "$f") || return 1
+  out=$(strip_marked <<<"$out")
   out=$(MARKER="$CODEX_MARKER" strip_marked <<<"$out")
   if ((!uninstall)); then
     printf -v command '%q codex-hook %s' "$BIN" "$CODEX_MARKER"
@@ -142,6 +157,7 @@ install_codex() {
           [{hooks:[{type:"command",command:$c,timeout:$t}]}])' <<<"$out")
     done
   fi
+  [ -f "$f" ] && backup "$f"
   write_json "$f" <<<"$out"
   if ((uninstall)); then
     AGENT_BUS_TOOL=codex "$BIN" codex disable-all
@@ -153,15 +169,36 @@ install_codex() {
 }
 
 remove_legacy() {
-  local f
+  local f out rc=0
   for f in "$HOME/.codex/hooks.json" "$HOME/.cursor/hooks.json"; do
     [ -f "$f" ] || continue
     f=$(real "$f")
     grep -q 'agent-bus' "$f" || continue
+    out=$(read_json "$f") || { rc=1; continue; }
+    out=$(strip_marked <<<"$out")
     backup "$f"
-    strip_marked <"$f" | write_json "$f"
+    write_json "$f" <<<"$out"
     echo "legacy:   removed agent-bus hooks from $f"
   done
+  return "$rc"
+}
+
+is_our_skill_link() { # dir/name name
+  local dest="$1" name="$2" target root
+  [ -L "$dest" ] || return 1
+  target=$(readlink "$dest") || return 1
+  target="${target%/}"
+  [ "$target" = "$ROOT/skills/$name" ] && return 0
+  case "$target" in
+    "$SHARE/current/skills/$name"|"$SHARE/versions/"*"/skills/$name") return 0 ;;
+    */opt/agent-bus/libexec/skills/"$name"|*/Cellar/agent-bus/*/libexec/skills/"$name") return 0 ;;
+    */skills/"$name")
+      [ ! -e "$dest" ] && return 0
+      case "$target" in
+        /*) root="${target%/skills/"$name"}"; [ -x "$root/bin/agent-bus" ] && return 0 ;;
+      esac ;;
+  esac
+  return 1
 }
 
 # The /agent-bus skill, linked (not copied) so `git pull` keeps it current.
@@ -172,12 +209,12 @@ link_skill() { # dir name
   local dest="$1/$2" src="$ROOT/skills/$2"
   [ -d "$src" ] || return 0
   if ((uninstall)); then
-    if [ -L "$dest" ] && [ "$(readlink "$dest")" = "$src" ]; then rm -f "$dest"; echo "skill:    removed $dest"; fi
+    if is_our_skill_link "$dest" "$2"; then rm -f "$dest"; echo "skill:    removed $dest"; fi
     return 0
   fi
   mkdir -p "$1"
-  if [ -L "$dest" ]; then ln -sfn "$src" "$dest"
-  elif [ -e "$dest" ]; then
+  if is_our_skill_link "$dest" "$2"; then ln -sfn "$src" "$dest"
+  elif [ -L "$dest" ] || [ -e "$dest" ]; then
     [ "$2" = agent-bus ] && echo "skill:    $dest exists and is not ours — left alone" >&2
     return 0
   else ln -s "$src" "$dest"; fi
@@ -230,20 +267,20 @@ install_pi() {
 }
 
 install_skills() {
-  local dirs=''
-  ((do_claude)) && dirs="$CLAUDE_DIR/skills"
-  ((do_opencode)) && [ "$dirs" != "$HOME/.claude/skills" ] && dirs="$dirs $HOME/.claude/skills"
-  ((do_codex)) && dirs="$dirs ${CODEX_HOME:-$HOME/.codex}/skills"
-  ((do_pi)) && dirs="$dirs $PI_DIR/skills"
-  local d
-  for d in $dirs; do link_skill "$d" agent-bus; link_skill "$d" handoff; done
+  local dirs=() d
+  ((do_claude)) && dirs+=("$CLAUDE_DIR/skills")
+  ((do_opencode)) && { ((!do_claude)) || [ "$CLAUDE_DIR" != "$HOME/.claude" ]; } && dirs+=("$HOME/.claude/skills")
+  ((do_codex)) && dirs+=("${CODEX_HOME:-$HOME/.codex}/skills")
+  ((do_pi)) && dirs+=("$PI_DIR/skills")
+  for d in "${dirs[@]+"${dirs[@]}"}"; do link_skill "$d" agent-bus; link_skill "$d" handoff; done
 }
 
-((do_claude)) && install_claude
-((do_opencode)) && install_opencode
-((do_codex)) && install_codex
-((do_antigravity)) && install_antigravity
-((do_pi)) && install_pi
+rc=0
+((do_claude)) && { install_claude || rc=1; }
+((do_opencode)) && { install_opencode || rc=1; }
+((do_codex)) && { install_codex || rc=1; }
+((do_antigravity)) && { install_antigravity || rc=1; }
+((do_pi)) && { install_pi || rc=1; }
 install_skills
-((legacy)) && remove_legacy
-exit 0
+((legacy)) && { remove_legacy || rc=1; }
+exit "$rc"

@@ -1582,7 +1582,8 @@ out=$(f20 w1 ww1 triage)
 assert_has "F20: triage shows live named-role holder as owner" "owner $REL" "$out"
 assert_lacks "F20: triage does not mark named-role work GONE" "GONE" "$out"
 
-# F21: refiling existing work into a lane swept before the refiling keeps it open
+# F21: refiling existing work into a lane swept before the refiling keeps it open,
+# and a later age-based sweep still closes a backdated refiled item
 f21() { AGENT_BUS_HOME="$CF/b21" AGENT_BUS_SESSION="$1" AGENT_BUS_TOOL=claude AGENT_BUS_WT="$2" "$BIN" "${@:3}"; }
 f21 pm wpm role pm >/dev/null
 f21 w1 ww1 lane alpha >/dev/null
@@ -1591,19 +1592,36 @@ f21 pm wpm lane beta sweep --older 0 --reason cleanup >/dev/null
 f21 pm wpm file "$fid" beta >/dev/null
 out=$(f21 pm wpm triage --lane beta)
 assert_has "F21: refiled item stays open after an earlier sweep on target lane" "$fid" "$out"
+old10=$(( $(date -u +%s) - 10 * 86400 ))
+jq -c --arg id "$fid" --argjson e "$old10" 'if .kind == "msg" and .id == $id then .epoch = $e else . end' \
+  "$CF/b21/ledger.jsonl" >"$CF/b21/ledger.tmp" && mv "$CF/b21/ledger.tmp" "$CF/b21/ledger.jsonl"
+f21 pm wpm lane beta sweep --older 3 --reason aged >/dev/null
+assert_has "F21: age sweep closes a 10d-old refiled item" "no open work" "$(f21 pm wpm triage --lane beta)"
 
-# F22: gc keeps a close row whose closed message is newer than the retention cutoff
+# F22: gc keeps a close row (and close-reply body) for a newer message, and scales past ARG_MAX
 f22() { AGENT_BUS_HOME="$CF/b22" AGENT_BUS_SESSION="$1" AGENT_BUS_TOOL=claude AGENT_BUS_WT="$2" "$BIN" "${@:3}"; }
 f22 pm wpm role pm >/dev/null
 gid=$(f22 w1 ww1 post --to @pm --state question -m '# skewed close' | idof)
 f22 pm wpm resolve "$gid" --reason done >/dev/null
+gid2=$(f22 w1 ww1 post --to @pm --state question -m '# skewed reply close' | idof)
+rid2=$(f22 pm wpm reply "$gid2" -m 'kept close reply body' | idof)
 cut22=$(( $(date -u +%s) - 14 * 86400 ))
-jq -c --arg id "$gid" --argjson m "$((cut22 + 120))" --argjson r "$((cut22 - 120))" '
-  if .kind == "msg" and .id == $id then .epoch = $m
-  elif .kind == "resolve" and .msg == $id then .epoch = $r
+jq -c --arg id "$gid" --arg id2 "$gid2" --arg rid2 "$rid2" --argjson m "$((cut22 + 120))" --argjson r "$((cut22 - 120))" '
+  if .kind == "msg" and (.id == $id or .id == $id2) then .epoch = $m
+  elif (.kind == "resolve" and .msg == $id) or (.kind == "msg" and .id == $rid2) then .epoch = $r
   else . end' "$CF/b22/ledger.jsonl" >"$CF/b22/ledger.tmp" && mv "$CF/b22/ledger.tmp" "$CF/b22/ledger.jsonl"
 f22 pm wpm gc >/dev/null
 assert_has "F22: gc does not reopen closed work under peer clock skew" "no open work" "$(f22 pm wpm triage)"
+assert_has "F22: kept close reply retains its body" "kept close reply body" "$(f22 pm wpm show "$rid2")"
+f22b() { AGENT_BUS_HOME="$CF/b22b" AGENT_BUS_SESSION=pm AGENT_BUS_TOOL=claude AGENT_BUS_WT=wpm "$BIN" "$@"; }
+f22b who >/dev/null
+now22=$(date -u +%s)
+awk -v recent="$now22" -v old="$((cut22 - 3600))" 'BEGIN {
+  for (i = 1; i <= 40000; i++) printf "{\"kind\":\"msg\",\"id\":\"20261205T000000Z-%08x\",\"epoch\":%d,\"from\":\"claude/a.1\",\"to\":\"claude/b.2\",\"state\":\"fyi\",\"repo\":\"r\",\"repo_id\":\"rid\",\"subject\":\"s\"}\n", i, recent;
+  for (i = 1; i <= 1000; i++) printf "{\"kind\":\"msg\",\"id\":\"20260101T000000Z-%08x\",\"epoch\":%d,\"from\":\"claude/a.1\",\"to\":\"claude/b.2\",\"state\":\"fyi\",\"repo\":\"r\",\"repo_id\":\"rid\",\"subject\":\"s\"}\n", i, old;
+}' >"$CF/b22b/ledger.jsonl"
+out=$(f22b gc)
+assert_has "F22: gc rotates 1000 old rows with 40000 recent rows (no ARG_MAX failure)" "1000 ledger rows rotated" "$out"
 
 # F23: explicit multiline --subject collapses newlines instead of splitting packets or polluting read cursor
 f23() { AGENT_BUS_HOME="$CF/b23" AGENT_BUS_SESSION="$1" AGENT_BUS_TOOL=claude AGENT_BUS_WT="$2" "$BIN" "${@:3}"; }

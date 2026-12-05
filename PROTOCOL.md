@@ -662,7 +662,16 @@ looks dead.
   `peer sync` (push and pull) at most once a minute
   (`AGENT_BUS_PEER_EVERY`). A pull also caches the peer's live seats in
   `state/peer.<host>.seats.json`, which `who` lists and `post` uses to name
-  the machine a recipient is on.
+  the machine a recipient is on. The snapshot carries each seat's repo,
+  worktree and the PM roles it holds. `who` refreshes a snapshot older than
+  two minutes, and `post` refreshes once before deciding a seat is gone.
+- **A seat on a linked Mac is live.** It is never "gone" here and never gets
+  an heir here (a seat with the same worktree name on this Mac is someone
+  else). `triage` and `who` count it as a live owner. `@pm`, a lane and a
+  display name resolve to a PM, lane or seat a linked Mac reports. This Mac's
+  watch leaves work owned by the other Mac's seats to that Mac's watch, which
+  wakes them with their own read state. Each Mac's watch chases only its own
+  seats, so nothing is chased twice.
 - **Repo identity** comes from the path of the git common dir, so a repo
   counts as the same on two machines only at the same path. Claims are files
   and stay local.

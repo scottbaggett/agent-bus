@@ -537,6 +537,8 @@ role_map() {
 # Whether any live seat in this repo carries lane $1.
 lane_exists() {
   [ -n "$(lane_pm_seat "$1")" ] && return 0
+  peer_seat_rows | jq -e -s --arg l "$1" --arg rid "$REPO_ID" \
+    'any(.[]; .repo_id == $rid and (.lane == $l or ((.roles // []) | index("pm:" + $l) != null)))' >/dev/null 2>&1 && return 0
   local now; now=$(now_epoch)
   seat_rows | jq -e -s --arg l "$1" --arg rid "$REPO_ID" \
     --argjson cut "$(( now - SEAT_TTL ))" \
@@ -743,10 +745,12 @@ select_packets() {
 open_items() {
   local now lane="${1:-}"; now=$(now_epoch)
   local live reads
-  live=$(seat_rows | jq -sc --argjson cut "$((now - SEAT_TTL))" \
-    --argjson codex_cut "$(( now - CODEX_MAX_IDLE_TTL ))" \
-    "$JQ_SEAT_LIVE"'[.[] | select(buslive($cut; $codex_cut)) | {addr, scope: ((.tool // "") + "/" + (.wt // ""))}]')
-  reads=$(for a in $(jq -r '.[].addr' <<<"$live"); do
+  live=$( { seat_rows | jq -c --argjson cut "$((now - SEAT_TTL))" \
+      --argjson codex_cut "$(( now - CODEX_MAX_IDLE_TTL ))" \
+      "$JQ_SEAT_LIVE"'select(buslive($cut; $codex_cut)) | {addr, scope: ((.tool // "") + "/" + (.wt // ""))}'
+    # A seat live on a linked Mac owns its work too (its reads live there).
+    peer_seat_rows | jq -c '{addr, scope, peer: true}'; } | jq -sc .)
+  reads=$(for a in $(jq -r '.[] | select((.peer // false) | not) | .addr' <<<"$live"); do
       f="$BUS/state/$(slugify "$a").json"
       [ -f "$f" ] && jq -c --arg a "$a" '{($a): (.read // [])}' "$f" 2>/dev/null
     done | jq -sc 'add // {}')
@@ -758,7 +762,8 @@ open_items() {
       | . + {lane: item_lane($fm)}
       | select($lane == "" or (lanes_of | index($lane)))
       | (if ((.to // "") | startswith("@")) then
-           ([lane_pm_of, $pm, "(no PM)"] | map(select(. != "")) | first)
+           ([lane_pm_of, $pm, ([lanes_of[] | $peerpm[.] // empty] | first // ""), ($peerpm[""] // ""), "(no PM)"]
+            | map(select(. != "")) | first)
          else .to end) as $o
       | . + {owner: $o,
              gone: ($live | any(.addr == $o or .scope == $o) | not),
@@ -767,7 +772,9 @@ open_items() {
              stale: ((.epoch // 0) <= $now - $stale)}]
     | sort_by(.epoch // 0) | .[]' \
     --argjson live "$live" --argjson reads "$reads" --argjson now "$now" --arg lane "$lane" \
-    --argjson pickup "$PICKUP_SECS" --argjson stale "$((STALE_HOURS * 3600))"
+    --argjson pickup "$PICKUP_SECS" --argjson stale "$((STALE_HOURS * 3600))" \
+    --argjson peerpm "$(peer_seat_rows | jq -sc --arg rid "$REPO_ID" '[.[] | select(.repo_id == $rid) | .addr as $a
+        | (.roles // [])[] | {(if . == "pm" then "" else ltrimstr("pm:") end): $a}] | add // {}')"
 }
 
 # ------------------------------------------------------------------ render
@@ -1556,8 +1563,44 @@ cmd_activity() {
 }
 
 # `agent-bus avatar [seat]`: a seat's bot (yours by default).
+# Seats whose display name ("Crisp Moose") is $1, any case, as "rank<TAB>addr"
+# lines: 0 live here, 1 known here but not live, 2 live on a linked Mac (its
+# last snapshot).
+seats_named() {
+  local want now f a rank; want=$(printf '%s' "$1" | tr '[:upper:]' '[:lower:]'); now=$(now_epoch)
+  { seat_rows | jq -r --argjson cut "$(( now - SEAT_TTL ))" --argjson codex_cut "$(codex_idle_cut)" \
+      "$JQ_SEAT_LIVE"'"\(if buslive($cut; $codex_cut) then 0 else 1 end)\t\(.addr)"'
+    for f in "$BUS"/state/peer.*.seats.json; do [ -f "$f" ] && jq -r '.[]? | "2\t\(.addr)"' "$f" 2>/dev/null; done
+  } | while IFS=$'\t' read -r rank a; do
+        [ -n "$a" ] && [ "$(seat_name "$a" | tr '[:upper:]' '[:lower:]')" = "$want" ] && printf '%s\t%s\n' "$rank" "$a"
+      done | sort -u
+  return 0
+}
+# A display name to its seat address: the one live seat by that name here,
+# else the one on a linked Mac, else the one known here. Fails, saying why,
+# when there is none or more than one.
+resolve_name() { # name
+  local rows r
+  rows=$(seats_named "$1")
+  for r in 0 2 1; do
+    local hits; hits=$(awk -F'\t' -v r="$r" '$1 == r {print $2}' <<<"$rows" | sort -u)
+    case "$(grep -c . <<<"$hits")" in
+      0) continue ;;
+      1) printf '%s' "$hits"; return 0 ;;
+      *) printf 'more than one seat is named "%s": %s. Use the seat address.' "$1" "$(tr '\n' ' ' <<<"$hits" | sed 's/ $//')"; return 1 ;;
+    esac
+  done
+  # Not found: a linked Mac's seat list may predate the seat. Refresh once.
+  if [ -z "${_NAMES_REFRESHED:-}" ] && [ -n "$(peer_list)" ] && [ "${AGENT_BUS_NO_PEERS:-0}" != 1 ]; then
+    local h; for h in $(peer_list); do peer_fetch_seats "$h" >/dev/null 2>&1 || true; done
+    _NAMES_REFRESHED=1 resolve_name "$1"; return
+  fi
+  printf 'no seat is named "%s" (agent-bus who lists seats and their names).' "$1"; return 1
+}
+
 cmd_avatar() {
   local addr="${1:-$ADDR}" tool
+  case "$addr" in */*) ;; *) addr=$(resolve_name "$addr") || die "avatar: $addr" ;; esac
   tool=${addr%%/*}
   avatar_art "$addr" "$tool" "$(use_color && echo 1 || echo 0)" | while IFS= read -r line; do printf '  %s\n' "$line"; done
   printf '  %s · %s\n' "$(seat_name "$addr")" "$addr"
@@ -1588,6 +1631,7 @@ cmd_whoami() {
 }
 
 cmd_who() {
+  peer_refresh_seats 120
   local now; now=$(now_epoch)
   local cut=$(( now - SEAT_TTL )) pm rows
   pm=$(pm_seat)
@@ -1705,10 +1749,17 @@ cmd_post() {
   done
 
   in_list "$state" "$STATES" || die "post: --state must be one of: $STATES"
+  # A display name ("Crisp Moose") is a seat: resolve it, or refuse. It used
+  # to be stored as the address, and such a packet reached nobody.
+  case "$to" in
+    */*|@*|'') ;;
+    *) local named; named=$(resolve_name "$to") || die "post: $named"
+       printf 'note: "%s" is %s\n' "$to" "$named" >&2; to="$named" ;;
+  esac
   [ -n "$to" ] || die "post: --to is required — a seat from 'agent-bus who', @pm, a lane, or @here|@repo|@all to broadcast"
   case "$to" in
     @here|@repo|@all|@lead) ;;
-    @pm) [ -n "$(pm_seat)" ] || { [ -n "$LANE" ] && [ -n "$(lane_pm_seat "$LANE")" ]; } \
+    @pm) [ -n "$(pm_seat)" ] || { [ -n "$LANE" ] && [ -n "$(lane_pm_seat "$LANE")" ]; } || peer_has_pm "$LANE" \
            || die "post: no PM registered for ${LANE:+lane @$LANE or }$REPO — that seat should run 'agent-bus role pm${LANE:+ --lane $LANE}'" ;;
     @*) [ -n "$(role_seat "${to#@}")" ] || { valid_lane "${to#@}" && lane_exists "${to#@}"; } \
           || die "post: unknown scope $to (use a seat from 'agent-bus who', a role, a lane, @here, @repo, @pm, @lead, or @all)" ;;
@@ -1716,7 +1767,12 @@ cmd_post() {
   # A restarted agent gets a new seat name. A post to the old one would wait
   # forever, so it goes to the live seat with the same tool and worktree.
   case "$to" in */*.*)
-    if ! seat_live "$to"; then
+    # A seat live on a linked Mac is not gone: it never gets an heir here
+    # (one with the same worktree name here is someone else). The seat list
+    # may predate it, so refresh once before deciding.
+    if ! seat_live "$to" && [ -n "$(peer_list)" ] && [ "${AGENT_BUS_NO_PEERS:-0}" != 1 ] \
+       && ! peer_of_seat "$to" >/dev/null 2>&1; then peer_refresh_seats 0; fi
+    if ! seat_live "$to" && ! { [ "${AGENT_BUS_NO_PEERS:-0}" != 1 ] && peer_of_seat "$to" >/dev/null 2>&1; }; then
       local heir; heir=$(live_heir "$to")
       if [ -n "$heir" ]; then
         printf 'note: %s is gone; sending to %s (same tool and worktree)\n' "$to" "$heir" >&2
@@ -2137,7 +2193,7 @@ peer_ingest() { # from-host
 }
 # A seat this machine has never seen, while peers are linked, is taken to be on a peer.
 seat_on_peer() { peer_of_seat "$1" >/dev/null || { [ -n "$(peer_list)" ] && [ ! -f "$BUS/seats/$(printf '%s' "$1" | tr / _).json" ]; }; }
-peer_self() { /usr/sbin/scutil --get LocalHostName 2>/dev/null || hostname -s; }
+peer_self() { [ -n "${AGENT_BUS_PEER_NAME:-}" ] && { printf '%s' "$AGENT_BUS_PEER_NAME"; return 0; }; /usr/sbin/scutil --get LocalHostName 2>/dev/null || hostname -s; }
 
 peer_push() { # host
   local host="$1" since now errf
@@ -2185,9 +2241,44 @@ peer_health() { # host ok|fail errfile
 # The live seats here, for a peer's `who`. Local seats only, never ones
 # learned from another peer.
 peer_seats_json() {
-  local now; now=$(now_epoch)
-  seat_rows | jq -c --argjson cut "$(( now - SEAT_TTL ))" --argjson codex_cut "$(( now - CODEX_MAX_IDLE_TTL ))" \
-    "$JQ_SEAT_LIVE"'select(buslive($cut; $codex_cut)) | {addr, tool, repo, branch, epoch, lane: (.lane // ""), focus: (.focus // ""), activity: (.activity // ""), activity_at: (.activity_at // 0), stage: (.stage // "")}' | jq -cs .
+  local now f b roles; now=$(now_epoch)
+  # PM roles held here, so the other Mac can route @pm and lanes to them:
+  # [{addr, repo_id (slug), role: "pm" | "pm:<lane>"}].
+  roles=$(for f in "$BUS"/state/roles/*.pm; do
+      [ -f "$f" ] || continue; b=${f##*/}
+      case "$b" in (*.lane.*.pm) r="pm:${b#*.lane.}"; r=${r%.pm} ;; (*) r=pm ;; esac
+      jq -nc --arg a "$(head -1 "$f" | tr -d '\n')" --arg rid "${b%%.*}" --arg r "$r" '{addr: $a, repo_id: $rid, role: $r}'
+    done | jq -sc .)
+  seat_rows | jq -c --argjson cut "$(( now - SEAT_TTL ))" --argjson codex_cut "$(( now - CODEX_MAX_IDLE_TTL ))" --argjson roles "$roles" \
+    "$JQ_SEAT_LIVE"'select(buslive($cut; $codex_cut)) | . as $s
+      | {addr, tool, repo, repo_id: (.repo_id // ""), wt: (.wt // ""), branch, epoch, lane: (.lane // ""), focus: (.focus // ""),
+         activity: (.activity // ""), activity_at: (.activity_at // 0), stage: (.stage // ""),
+         roles: [$roles[] | select(.addr == $s.addr and .repo_id == (($s.repo_id // "") | gsub("[/:@ ]"; "_"))) | .role]}' | jq -cs .
+}
+# Every seat the linked Macs reported live at their last snapshot, one JSON
+# row each, with its host.
+peer_seat_rows() {
+  [ "${AGENT_BUS_NO_PEERS:-0}" != 1 ] || return 0
+  local h f; for h in $(peer_list); do
+    f=$(peer_seats_file "$h"); [ -f "$f" ] || continue
+    jq -c --arg h "$h" '.[]? | . + {host: $h, scope: (if (.wt // "") != "" then ((.tool // "") + "/" + .wt) else (.addr | sub("\\.[^./]+$"; "")) end)}' "$f" 2>/dev/null
+  done
+  return 0
+}
+# Whether a linked Mac reports a PM for this repo (and lane, if given).
+peer_has_pm() { # [lane]
+  peer_seat_rows | jq -e -s --arg rid "$REPO_ID" --arg l "${1:-}" \
+    'any(.[]; .repo_id == $rid and ((.roles // []) | (index("pm") != null or ($l != "" and index("pm:" + $l) != null))))' >/dev/null 2>&1
+}
+# Refresh a linked Mac's seat list that is older than $1 seconds (default 120).
+peer_refresh_seats() { # [max-age]
+  [ "${AGENT_BUS_NO_PEERS:-0}" != 1 ] || return 0
+  local h f m now; now=$(now_epoch)
+  for h in $(peer_list); do
+    f=$(peer_seats_file "$h"); m=$(stat -f %m "$f" 2>/dev/null || stat -c %Y "$f" 2>/dev/null || echo 0)
+    (( now - m >= ${1:-120} )) && { peer_fetch_seats "$h" >/dev/null 2>&1 || true; }
+  done
+  return 0
 }
 peer_seats_file() { printf '%s/state/peer.%s.seats.json' "$BUS" "$1"; }
 peer_fetch_seats() { # host
@@ -3074,12 +3165,15 @@ watch_repo() {
       | ([$seats[] | select(.addr == $o) | .session] | first // "") as $sess
       | [$os[].addr, ($seats[] | select($sess != "" and $sess != "local" and .session == $sess) | .addr)] as $mine
       | . + {owner: $o, owner_live: ($os | any(.live)),
+             peer_owned: (($os | any(.live) | not) and ($peerseats | any(.addr == $o or .scope == $o))),
              read: (([$mine[] | ($reads[.] // []) | index($m.id) != null] | any)
                     or (($replies[$m.id] // []) | any(. as $f | $mine | index($f) != null))
                     # An answer its recipient has written back after is read.
                     or ($m.reply and ([$mine[] | ($lastto[.] // {})[$m.from] // 0] | max // 0) > ($m.epoch // 0)))}]' \
     --argjson seats "$seats" --argjson reads "$reads" --argjson now "$now" --argjson maxage "$maxage" \
-    --argjson since "$since" --argjson lastto "$lastto")
+    --argjson since "$since" --argjson lastto "$lastto" --argjson peerseats "$(peer_seat_rows | jq -sc '[.[] | {addr, scope}]')")
+  # Work owned by a seat on a linked Mac is that Mac's watch's to chase.
+  items=$(jq -c '[.[] | select((.peer_owned // false) | not)]' <<<"$items")
   alerts=$(watch_open_alerts | jq -sc '.')
   local st; st=$(watch_get '.')
 

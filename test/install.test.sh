@@ -15,6 +15,11 @@ assert_lacks() { if grep -Fq -- "$2" <<<"$3"; then bad "$1" "  unexpected: $2"; 
 T=$(mktemp -d)
 trap 'rm -rf "$T"' EXIT
 for _v in $(env | sed -n 's/^\(AGENT_BUS_[A-Z0-9_]*\)=.*/\1/p'); do unset "$_v"; done
+# Every override that points an installer at a real config dir goes, or a
+# run from inside an agent writes to the user's own config (CLAUDE_CONFIG_DIR
+# did: it rewrote the real Claude hooks to this temp dir).
+unset CLAUDE_CONFIG_DIR PI_CODING_AGENT_DIR XDG_CONFIG_HOME AGENT_BUS_ANTIGRAVITY_DIR AGENT_BUS_CODEX_SETTINGS AGENT_BUS_BIN
+for _v in $(env | sed -n 's/^\(AGENT_BUS_[A-Z0-9_]*\)=.*/\1/p'); do unset "$_v"; done
 export HOME="$T/home" CODEX_HOME="$T/home/.codex"
 export AGENT_BUS_HOME="$T/bus"
 export AGENT_BUS_TUI_URL="file://$T/no-such-tui"   # no network: no TUI asset unless a test makes one

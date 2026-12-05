@@ -679,13 +679,18 @@ looks dead.
 
 ## Locking
 
-The ledger and per-seat state files are protected by cross-platform advisory
-locks (`bus_lock`/`bus_unlock` in the CLI).  On Linux, `flock(1)` is used; on
-macOS and other POSIX systems, a PID-stamped regular file (`*.buslock`) is used
-with liveness checking via `kill -0`.  Stale locks left by crashed processes are
-detected and reclaimed automatically; callers never steal blindly after a
-timeout.  The Python Codex adapter (`lib/codex_queue.py`) uses the same
-`.buslock` convention so bash and Python serialise to the same state files.
+The ledger and per-seat state files are protected by an advisory kernel
+`flock` on `<file>.flock` (`bus_lock`/`bus_unlock` in the CLI). `flock(1)`
+takes it where installed; on macOS, perl takes it on the shell's own open file.
+The kernel releases it when its holder dies, so nothing is ever reclaimed or
+deleted, and no writer can remove a lock another has just taken. A lock held
+past the timeout fails the call; it is never stolen. The Python Codex adapter
+(`lib/codex_queue.py`) takes the same flock, so bash and Python serialise on
+one lock. `*.buslock` files from older versions are inert.
+
+A close (`resolve`, `post --close`) checks that its item is still open under
+the ledger lock it appends with, so two seats closing or handing off one item
+at once can't both succeed.
 
 ## Storage
 

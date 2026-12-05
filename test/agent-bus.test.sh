@@ -1231,15 +1231,54 @@ conc_n=$(jq -rcR 'fromjson? // empty | select(.kind=="msg" and (.subject | start
 assert_eq "concurrent posts: all 10 rows land in ledger" "10" "$conc_n"
 b read >/dev/null
 
-# Stale lock recovery: a .buslock file with a dead PID is cleaned up by the
-# next call without blocking.
+# The bus lock is a kernel flock: a dead holder never blocks, and the lock
+# file is never deleted (deleting it let one writer remove another's lock).
 ( : ) & _dead=$!; wait $_dead 2>/dev/null || true
-printf '%d\n' "$_dead" > "$BUS_HOME/ledger.jsonl.buslock"
-out=$(a post --to "$B" -m "# after stale lock" 2>&1)
-assert_has "post succeeds after stale ledger buslock" "posted" "$out"
-assert_eq "stale buslock file removed" "no" \
-  "$( [ -f "$BUS_HOME/ledger.jsonl.buslock" ] && echo yes || echo no )"
+printf '%d\n' "$_dead" > "$BUS_HOME/ledger.jsonl.buslock"   # left by an older version
+out=$(a post --to "$B" -m "# after an old lock file" 2>&1)
+assert_has "an old PID lock file blocks nothing" "posted" "$out"
+assert_eq "the lock file stays after use" yes "$([ -f "$BUS_HOME/ledger.jsonl.flock" ] && echo yes)"
+perl -MFcntl=:flock -e 'open(my $f, ">>", $ARGV[0]) or die; flock($f, LOCK_EX) or die; sleep 30' "$BUS_HOME/ledger.jsonl.flock" & _holder=$!
+sleep 0.5; kill -9 "$_holder"; wait "$_holder" 2>/dev/null || true
+out=$(a post --to "$B" -m "# after a killed holder" 2>&1)
+assert_has "a holder killed mid-lock blocks nothing" "posted" "$out"
+# Bash and Python serialise on the same lock.
+if command -v python3 >/dev/null 2>&1; then
+  python3 -c '
+import sys, time; sys.path.insert(0, sys.argv[1])
+from pathlib import Path; import codex_queue
+with codex_queue.state_lock(Path(sys.argv[2])):
+    open(sys.argv[3], "w").close(); time.sleep(1.5)' "$ROOT/lib" "$BUS_HOME/ledger.jsonl" "$BUS_HOME/py.held" &
+  _py=$!
+  while [ ! -e "$BUS_HOME/py.held" ]; do sleep 0.05; done
+  _t0=$(perl -MTime::HiRes=time -e 'printf "%.0f", time*1000')
+  a post --to "$B" -m "# waits for python" >/dev/null 2>&1
+  _t1=$(perl -MTime::HiRes=time -e 'printf "%.0f", time*1000')
+  wait "$_py"; rm -f "$BUS_HOME/py.held"
+  assert_eq "a post waits while Python holds the lock" yes "$( (( _t1 - _t0 >= 1000 )) && echo yes || echo no)"
+fi
 b read >/dev/null
+
+# Many writers and gc at once: no post is lost.
+for _i in $(seq 1 12); do a post --to "$B" -m "# stress_$_i" >/dev/null 2>&1 & done
+for _g in 1 2 3; do "$BIN" gc >/dev/null 2>&1 & done
+wait
+assert_eq "twelve concurrent posts and three gc runs lose nothing" 12 \
+  "$(jq -rcR 'fromjson? // empty | select(.kind=="msg" and (.subject | startswith("stress_")))' "$BUS_HOME/ledger.jsonl" | wc -l | tr -d ' ')"
+b read >/dev/null
+
+# Two seats handing off one item at once: both pass their checks, then wait
+# on their bodies (FIFOs) before appending. Exactly one may close it.
+_it=$(a post --to "$B" --state handoff -m "# contested" | idof)
+_F=$(mktemp -d); mkfifo "$_F/f1" "$_F/f2"
+a post --re "$_it" --close handed-off --to "$B" --state handoff --file "$_F/f1" >"$_F/o1" 2>&1 &
+b post --re "$_it" --close handed-off --to "$(addr a)" --state handoff --file "$_F/f2" >"$_F/o2" 2>&1 &
+sleep 1.5; echo "# from the sender" >"$_F/f1"; echo "# from the owner" >"$_F/f2"; wait
+assert_eq "two handoffs of one item at once: one successor" 1 \
+  "$(jq -rcR --arg id "$_it" 'fromjson? // empty | select(.kind=="msg" and .re==$id and (.close // "") != "")' "$BUS_HOME/ledger.jsonl" | wc -l | tr -d ' ')"
+assert_has "the other is told it is already closed" "is already closed" "$(cat "$_F/o1" "$_F/o2")"
+rm -rf "$_F"; b read >/dev/null; a read >/dev/null
+
 
 # gc+append race: add 50 old rows so gc has something to rotate, then run gc
 # and a concurrent appender; the two new rows must survive rotation.

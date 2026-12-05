@@ -59,58 +59,28 @@ NOTICE_FRESH_SECS = 1800
 
 @contextlib.contextmanager
 def state_lock(path):
-    """PID-stamped exclusive lock, consistent with bus_lock in bin/agent-bus.
-
-    Uses a .buslock regular file (matching the bash implementation) rather than
-    the old .lock directory.  Stale locks (holder PID gone) are reclaimed; live
-    locks time out after 5 s with ValueError rather than stealing blindly.
-    """
-    import errno as _errno
-    lock = Path(str(path) + ".buslock")
-    deadline = time.monotonic() + 5.0
-    while True:
-        try:
-            # O_CREAT | O_EXCL is atomic on POSIX — fails if the file exists.
-            fd = os.open(str(lock), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-            os.write(fd, (str(os.getpid()) + "\n").encode())
-            os.close(fd)
-            break
-        except FileExistsError:
-            try:
-                content = lock.read_text().strip()
-                pid = int(content)
-                os.kill(pid, 0)  # raises OSError(ESRCH) if the process is gone
-            except FileNotFoundError:
-                continue  # released meanwhile; retry immediately
-            except ValueError:
-                # Empty or garbled: the holder may have created the file and
-                # not yet written its PID. Reclaiming that at once let two
-                # threads hold the lock together and overspend the wake budget.
-                # Only a lock that has stayed unreadable for 2 s is abandoned.
-                try:
-                    if time.time() - lock.stat().st_mtime > 2.0:
-                        lock.unlink()
-                        continue
-                except FileNotFoundError:
-                    continue
-            except OSError as exc:
-                if exc.errno == _errno.ESRCH:  # No such process: stale lock
-                    try:
-                        lock.unlink()
-                    except FileNotFoundError:
-                        pass
-                    continue
-                # EPERM or other: process may be alive, wait and retry
-            if time.monotonic() >= deadline:
-                raise ValueError("seat state is busy; packet remains unread")
-            time.sleep(0.025)
+    """The same lock as bus_lock in bin/agent-bus: a kernel flock on
+    <path>.flock. The kernel releases it if this process dies, and the file
+    is never deleted, so bash and Python always wait on one lock. A lock held
+    for 5 s raises ValueError rather than stealing it."""
+    import fcntl
+    fd = os.open(str(path) + ".flock", os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
     try:
-        yield
-    finally:
+        deadline = time.monotonic() + 5.0
+        while True:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except BlockingIOError:
+                if time.monotonic() >= deadline:
+                    raise ValueError("seat state is busy; packet remains unread")
+                time.sleep(0.025)
         try:
-            lock.unlink()
-        except FileNotFoundError:
-            pass
+            yield
+        finally:
+            fcntl.flock(fd, fcntl.LOCK_UN)
+    finally:
+        os.close(fd)
 
 
 def reserve(path, packet, budget, binary):

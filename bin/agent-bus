@@ -109,67 +109,45 @@ age() {
 
 # ---------------------------------------------------------------- locking
 #
-# Cross-platform exclusive advisory lock.
+# Exclusive advisory lock: a kernel flock on <base>.flock, held on fd 9.
 #
-#   macOS (bash 3.2, no flock(1)): PID-stamped regular file; 'set -C' makes
-#     the create atomic on POSIX.  Stale locks (holder PID gone) are reclaimed
-#     immediately.  Never proceeds after a timeout — fails with die() instead.
-#
-#   Linux (flock(1) available): flock on a regular file via fd 9.  The OS
-#     releases the lock automatically if the holder dies, so stale locks are
-#     impossible.  Uses fd 9; callers must never hold two bus_lock()s at once.
-#
-#   Both: the lock file is <base>.buslock so it is distinct from the old
-#     .lock directory used by prior versions (no migration needed; those
-#     directories are ignored and can be removed with `rm -rf *.lock`).
+#   flock(1) takes it where installed (Linux). Elsewhere (macOS has no
+#   flock(1)) perl, which ships with macOS, takes it on the same open file:
+#   a flock belongs to the open file, not the process, so it stays with this
+#   shell's fd 9 after perl exits.
+#   The kernel drops it when its holder dies, so a stale lock never needs
+#   reclaiming, and the file is never deleted: no writer can remove a lock
+#   another writer has just taken, and waiters never end up on different
+#   files. lib/codex_queue.py takes the same flock, so bash and Python
+#   serialise on one lock.
+#   Callers must never hold two bus_lock()s at once (one fd 9).
+#   Older versions used <base>.buslock (a PID file); those files are inert.
 #
 # bus_lock  <base-path> [timeout-secs]  — acquires or die()s
 # bus_unlock <base-path>                — releases
 
 bus_lock() {
-  local base="$1" timeout="${2:-10}" lockfile pid
-  lockfile="$base.buslock"
-  local deadline=$(( $(now_epoch) + timeout ))
-
+  local base="$1" timeout="${2:-10}" lockfile
+  lockfile="$base.flock"
+  exec 9>>"$lockfile" || die "bus: cannot open lock $(basename "$lockfile")"
   if command -v flock >/dev/null 2>&1; then
-    # Linux path: open fd 9 then flock it.  bash 3.2-safe (no exec {fd}).
-    exec 9>>"$lockfile"
-    while ! flock -n 9 2>/dev/null; do
-      (( $(now_epoch) >= deadline )) && {
-        { exec 9>&-; } 2>/dev/null || true
-        die "bus: timed out waiting for lock on $(basename "$lockfile") — remove it if the holder is gone"
-      }
-      sleep 0.05
-    done
+    flock -w "$timeout" 9 2>/dev/null && return 0
   else
-    # macOS / POSIX fallback: PID-stamped file with liveness check.
-    while true; do
-      # set -C makes '>' fail atomically if the file already exists.
-      if ( set -C; printf '%s\n' "$$" > "$lockfile" ) 2>/dev/null; then
-        return 0
-      fi
-      pid=$(cat "$lockfile" 2>/dev/null || printf '0')
-      if [[ "$pid" =~ ^[0-9]+$ ]] && ! kill -0 "$pid" 2>/dev/null; then
-        # Holder is gone: reclaim the stale lock.
-        rm -f "$lockfile"; continue
-      fi
-      (( $(now_epoch) >= deadline )) && \
-        die "bus: timed out waiting for lock on $(basename "$lockfile") (holder PID: ${pid:-?}) — remove it if the holder is gone"
-      sleep 0.05
-    done
+    perl -MFcntl=:flock -e 'open(my $f, ">&=", 9) or exit 2; my $end = time + $ARGV[0];
+      until (flock($f, LOCK_EX | LOCK_NB)) { exit 1 if time >= $end; select(undef, undef, undef, 0.05) }' "$timeout" \
+      && return 0
   fi
+  { exec 9>&-; } 2>/dev/null || true
+  die "bus: timed out after ${timeout}s waiting for the lock on $(basename "$lockfile")"
 }
 
 bus_unlock() {
-  local base="$1" lockfile
-  lockfile="$base.buslock"
-  if command -v flock >/dev/null 2>&1; then
-    flock -u 9 2>/dev/null || true
-    # Use { exec; } so 2>/dev/null scopes only to this block — bare
-    # 'exec N>&- 2>/dev/null' would permanently redirect fd 2 to /dev/null.
-    { exec 9>&-; } 2>/dev/null || true
-  fi
-  rm -f "$lockfile" 2>/dev/null || true
+  # Unlock explicitly: a child started under the lock keeps fd 9 open, and
+  # closing ours alone would leave the lock held for as long as it runs.
+  if command -v flock >/dev/null 2>&1; then flock -u 9 2>/dev/null || true
+  else perl -MFcntl=:flock -e 'open(my $f, ">&=", 9) and flock($f, LOCK_UN)' 2>/dev/null || true; fi
+  # { exec; } so 2>/dev/null scopes only to this block.
+  { exec 9>&-; } 2>/dev/null || true
 }
 
 # Codex idle expiry cut-off epoch for buslive().
@@ -452,6 +430,20 @@ seat_live() {
 ledger_append() {
   bus_lock "$LEDGER" 10
   printf '%s\n' "$1" >>"$LEDGER"
+  bus_unlock "$LEDGER"
+  LEDGER_DIRTY=1
+}
+# Append a row that closes item $1, only if it is still open: the check and
+# the append share the ledger lock, so two seats closing or handing off one
+# item can't both succeed (two successors for one item).
+ledger_append_closing() { # id row
+  bus_lock "$LEDGER" 10
+  if [ "$(lq 'closed($L)[$id] // false' --arg id "$1")" = true ]; then
+    bus_unlock "$LEDGER"
+    printf 'agent-bus: %s is already closed\n' "$1" >&2
+    return 1
+  fi
+  printf '%s\n' "$2" >>"$LEDGER"
   bus_unlock "$LEDGER"
   LEDGER_DIRTY=1
 }
@@ -1928,7 +1920,11 @@ cmd_post() {
      + (if $sha == "" then {} else {sha:$sha,dirty:$dirty} end)
      + (if $proof == "" then {} else {proof:($proof | fromjson)} end)' --arg user "$USER_SENT" --arg alert "$ALERT" \
      --arg sha "$sha" --argjson dirty "$dirty" --arg proof "$proof")
-  ledger_append "$rec"
+  if [ -n "$close" ]; then
+    ledger_append_closing "$re" "$rec" || { rm -f "$BUS/msg/$id.md"; exit 1; }
+  else
+    ledger_append "$rec"
+  fi
   # A reply proves the parent was seen.
   [ -n "$re" ] && mark_read "[\"$re\"]"
   [ -n "$close" ] && reset_wake
@@ -2818,8 +2814,8 @@ cmd_resolve() {
       closed=1
       continue
     fi
-    ledger_append "$(jq -nc --arg msg "$id" --arg by "$ADDR" --arg reason "$reason" --argjson epoch "$(now_epoch)" \
-      '{kind:"resolve",msg:$msg,by:$by,reason:$reason,epoch:$epoch}')"
+    ledger_append_closing "$id" "$(jq -nc --arg msg "$id" --arg by "$ADDR" --arg reason "$reason" --argjson epoch "$(now_epoch)" \
+      '{kind:"resolve",msg:$msg,by:$by,reason:$reason,epoch:$epoch}')" || { n_ok=$((n_ok - 1)); continue; }
     printf 'resolved %s (%s)\n' "$id" "$reason"
     closed=1
   done

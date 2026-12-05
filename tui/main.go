@@ -38,6 +38,11 @@ const (
 	modeSearch
 )
 
+type bodyEntry struct {
+	text, err string
+	done      bool
+}
+
 type model struct {
 	w, h     int
 	snap     *Snapshot
@@ -53,21 +58,21 @@ type model struct {
 	seen     map[string]time.Time
 
 	// The side panel: what the selected agent needs from you.
-	panel    tile
-	panelSel int
-	bodies   map[string]string
-	target   need
+	panel       tile
+	panelNeedID string
+	bodies      map[string]bodyEntry
 
-	chatSeat    Seat
-	chatPeer    string
-	chatMsgs    []chatMsg
-	chatBus     []chatMsg // its bus history; chatMsgs adds its transcript
-	chatStamp   string
-	chatView    viewport.Model
-	chatSending bool
-	chatNote    string
-	chatSel     int
-	chatFollow  bool // keep the newest entry selected as new ones arrive
+	chatSeat     Seat
+	chatPeer     string
+	chatMsgs     []chatMsg
+	chatBus      []chatMsg // its bus history; chatMsgs adds its transcript
+	chatStamp    string
+	chatView     viewport.Model
+	chatSending  bool
+	chatNote     string
+	chatSel      int
+	chatFollow   bool // keep the newest entry selected as new ones arrive
+	chatRendered string
 
 	titles     map[string]string // session titles, when an agent set no focus
 	titlesAt   time.Time
@@ -127,7 +132,7 @@ func newModel() model {
 	ti := textinput.New()
 	ti.CharLimit = 4000
 	ti.Prompt = ""
-	return model{loading: true, input: ti, seen: map[string]time.Time{}, bodies: map[string]string{}, titles: map[string]string{},
+	return model{loading: true, input: ti, seen: map[string]time.Time{}, bodies: map[string]bodyEntry{}, titles: map[string]string{},
 		ctx: map[string]agentCtx{}, git: map[string]gitInfo{}}
 }
 
@@ -240,21 +245,8 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			if msg.err != nil {
 				m.setStatus("✗ could not read the conversation: " + msg.err.Error())
 			} else {
-				var keep string
-				if !m.chatFollow && m.chatSel >= 0 && m.chatSel < len(m.chatMsgs) {
-					keep = m.chatMsgs[m.chatSel].ID + m.chatMsgs[m.chatSel].Kind
-				}
 				m.chatBus = msg.msgs
 				m.mergeTranscript()
-				m.chatSel = len(m.chatMsgs) - 1
-				if keep != "" {
-					for i, c := range m.chatMsgs {
-						if c.ID+c.Kind == keep {
-							m.chatSel = i
-						}
-					}
-				}
-				m.renderChat()
 			}
 		}
 		return m, nil
@@ -283,8 +275,13 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 
 	case tickMsg:
 		var cmd tea.Cmd
-		if !m.loading && m.snap != nil {
-			if st := ledgerStamp(m.snap.Bus); st != m.stamp || time.Since(m.lastLoad) > 15*time.Second {
+		if !m.loading {
+			if m.snap == nil {
+				if m.err != nil && time.Since(m.lastLoad) >= 5*time.Second {
+					m.loading = true
+					cmd = loadCmd()
+				}
+			} else if st := ledgerStamp(m.snap.Bus); st != m.stamp || time.Since(m.lastLoad) > 15*time.Second {
 				m.loading = true
 				cmd = loadCmd()
 			}
@@ -346,13 +343,19 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return m, loadCmd()
 
 	case showMsg:
-		if msg.err == nil {
-			_, body, ok := strings.Cut(msg.out, "\n---\n")
-			if !ok {
-				body = msg.out
+		if msg.err != nil {
+			reason := firstLine(msg.out)
+			if reason == "" {
+				reason = msg.err.Error()
 			}
-			m.bodies[msg.id] = strings.TrimSpace(body)
+			m.bodies[msg.id] = bodyEntry{err: reason}
+			return m, nil
 		}
+		_, body, ok := strings.Cut(msg.out, "\n---\n")
+		if !ok {
+			body = msg.out
+		}
+		m.bodies[msg.id] = bodyEntry{text: strings.TrimSpace(body), done: true}
 		return m, nil
 
 	case tea.KeyMsg:
@@ -380,35 +383,83 @@ func (m *model) clamp() {
 		m.cursor[paneAgents] = 0
 	}
 	m.fixCursor()
-	if n := len(m.panelNeeds()); m.panelSel >= n {
-		m.panelSel = max(0, n-1)
-	}
+	m.reconcilePanelNeed()
 }
 
 // panelNeeds is what the agent in the panel is waiting on you for.
 func (m model) panelNeeds() []need { return m.needs()[m.panel.seat.Addr] }
 
-func (m model) selectedNeed() (need, bool) {
-	ns := m.panelNeeds()
-	if m.panelSel < 0 || m.panelSel >= len(ns) {
-		return need{}, false
+func (m *model) reconcilePanelNeed() {
+	if !m.panelOpen() {
+		return
 	}
-	return ns[m.panelSel], true
+	ns := m.panelNeeds()
+	if m.panelNeedID != "" {
+		for _, n := range ns {
+			if n.ID == m.panelNeedID {
+				return
+			}
+		}
+		if m.mode == modeConfirm || m.mode == modeReply {
+			gone := m.panelNeedID
+			if m.mode == modeReply {
+				m.input.Blur()
+			}
+			m.mode = modePanel
+			m.setStatus("canceled: " + short(gone) + " is no longer open")
+		}
+	}
+	if len(ns) == 0 {
+		m.panelNeedID = ""
+		return
+	}
+	m.panelNeedID = ns[0].ID
 }
 
-// loadPanelBody fetches the selected item's full text once.
-func (m model) loadPanelBody() tea.Cmd {
-	if m.mode == modeNormal || m.mode == modeChat || m.mode == modeHelp {
+func (m *model) movePanelNeed(delta int) {
+	ns := m.panelNeeds()
+	if len(ns) == 0 {
+		m.panelNeedID = ""
+		return
+	}
+	idx := 0
+	for i, n := range ns {
+		if n.ID == m.panelNeedID {
+			idx = i
+			break
+		}
+	}
+	m.panelNeedID = ns[max(0, min(len(ns)-1, idx+delta))].ID
+}
+
+func (m model) selectedNeed() (need, bool) {
+	if m.panelNeedID == "" {
+		return need{}, false
+	}
+	for _, n := range m.panelNeeds() {
+		if n.ID == m.panelNeedID {
+			return n, true
+		}
+	}
+	return need{}, false
+}
+
+// loadPanelBody fetches the selected item's full text once, retrying after errors.
+func (m *model) loadPanelBody() tea.Cmd {
+	if !m.panelOpen() {
 		return nil
 	}
 	n, ok := m.selectedNeed()
 	if !ok {
 		return nil
 	}
-	if _, have := m.bodies[n.ID]; have {
+	if m.bodies == nil {
+		m.bodies = map[string]bodyEntry{}
+	}
+	if e, have := m.bodies[n.ID]; have && e.err == "" {
 		return nil
 	}
-	m.bodies[n.ID] = "" // in flight
+	m.bodies[n.ID] = bodyEntry{} // in flight
 	return showCmd(n.ID)
 }
 
@@ -417,7 +468,12 @@ func (m model) openPanel() (tea.Model, tea.Cmd) {
 	if !ok {
 		return m, nil
 	}
-	m.panel, m.panelSel, m.mode = t, 0, modePanel
+	same := m.panelOpen() && m.panel.seat.Addr == t.seat.Addr
+	m.panel, m.mode = t, modePanel
+	if !same {
+		m.panelNeedID = ""
+	}
+	m.reconcilePanelNeed()
 	return m, tea.Batch(m.loadPanelBody(), m.loadGit(t))
 }
 
@@ -457,8 +513,11 @@ func (m model) act(key string, t tile) (tea.Model, tea.Cmd) {
 		g, ok := m.git[t.seat.Addr]
 		switch {
 		case ok && g.PR != nil:
-			_ = openURL(g.PR.URL)
-			m.setStatus("✓ opened " + g.PR.Kind + " " + g.PR.ref())
+			if err := openURL(g.PR.URL); err != nil {
+				m.setStatus("✗ could not open " + g.PR.Kind + " " + g.PR.ref() + ": " + err.Error())
+			} else {
+				m.setStatus("✓ opened " + g.PR.Kind + " " + g.PR.ref())
+			}
 		case ok:
 			m.setStatus("✗ no PR or MR for " + g.Branch)
 		default:
@@ -518,13 +577,18 @@ func (m model) key(k tea.KeyMsg) (tea.Model, tea.Cmd) {
 		return m, nil
 	case modeConfirm:
 		m.mode = modePanel
+		n, ok := m.selectedNeed()
+		if !ok {
+			m.setStatus("canceled: item is no longer open")
+			return m, nil
+		}
 		switch k.String() {
 		case "y", "d":
-			return m, actionCmd("closed "+short(m.target.ID)+" (done)", "resolve", m.target.ID, "--reason", "done")
+			return m, actionCmd("closed "+short(n.ID)+" (done)", "resolve", n.ID, "--reason", "done")
 		case "c":
-			return m, actionCmd("closed "+short(m.target.ID)+" (canceled)", "resolve", m.target.ID, "--reason", "canceled")
+			return m, actionCmd("closed "+short(n.ID)+" (canceled)", "resolve", n.ID, "--reason", "canceled")
 		case "n":
-			return m, actionCmd("closed "+short(m.target.ID)+" (denied)", "resolve", m.target.ID, "--reason", "denied")
+			return m, actionCmd("closed "+short(n.ID)+" (denied)", "resolve", n.ID, "--reason", "denied")
 		}
 		m.setStatus("not closed")
 		return m, nil
@@ -538,11 +602,16 @@ func (m model) key(k tea.KeyMsg) (tea.Model, tea.Cmd) {
 			v := strings.TrimSpace(m.input.Value())
 			m.mode = modePanel
 			m.input.Blur()
+			n, ok := m.selectedNeed()
+			if !ok {
+				m.setStatus("canceled: item is no longer open")
+				return m, nil
+			}
 			if v == "" {
 				m.setStatus("empty reply, not sent")
 				return m, nil
 			}
-			return m, actionCmd("replied to "+short(m.target.ID), "reply", m.target.ID, "-m", v)
+			return m, actionCmd("replied to "+short(n.ID), "reply", n.ID, "-m", v)
 		}
 		var cmd tea.Cmd
 		m.input, cmd = m.input.Update(k)
@@ -553,18 +622,14 @@ func (m model) key(k tea.KeyMsg) (tea.Model, tea.Cmd) {
 			m.mode = modeNormal
 			return m, nil
 		case "up", "k":
-			if m.panelSel > 0 {
-				m.panelSel--
-			}
+			m.movePanelNeed(-1)
 			return m, m.loadPanelBody()
 		case "down", "j":
-			if m.panelSel < len(m.panelNeeds())-1 {
-				m.panelSel++
-			}
+			m.movePanelNeed(1)
 			return m, m.loadPanelBody()
 		case "r":
 			if n, ok := m.selectedNeed(); ok {
-				m.target, m.mode = n, modeReply
+				m.panelNeedID, m.mode = n.ID, modeReply
 				m.input.Placeholder = "your answer · enter sends and closes it · esc cancels"
 				m.input.SetValue("")
 				m.input.Width = m.panelW() - 6
@@ -574,7 +639,7 @@ func (m model) key(k tea.KeyMsg) (tea.Model, tea.Cmd) {
 			return m, nil
 		case "x":
 			if n, ok := m.selectedNeed(); ok {
-				m.target, m.mode = n, modeConfirm
+				m.panelNeedID, m.mode = n.ID, modeConfirm
 			}
 			return m, nil
 		case "c", "enter":
@@ -583,6 +648,9 @@ func (m model) key(k tea.KeyMsg) (tea.Model, tea.Cmd) {
 			return m.startOpen(m.panel)
 		case "t", "e", "p":
 			return m.act(k.String(), m.panel)
+		case "ctrl+r":
+			m.loading = true
+			return m, tea.Batch(loadCmd(), m.loadPanelBody())
 		case "left", "right", "h", "l":
 			// Fall through to the grid: move and follow with the panel.
 		default:
@@ -629,8 +697,9 @@ func (m model) key(k tea.KeyMsg) (tea.Model, tea.Cmd) {
 		return m.openPanel()
 	case "o":
 		if t, ok := m.selectedTile(); ok {
-			mm, _ := m.openPanel()
-			return mm.(model).startOpen(t)
+			mm, openCmd := m.openPanel()
+			mm2, startCmd := mm.(model).startOpen(t)
+			return mm2, tea.Batch(openCmd, startCmd)
 		}
 	case "t", "e", "p":
 		if t, ok := m.selectedTile(); ok {
@@ -729,7 +798,9 @@ func (m model) View() string {
 	if m.snap == nil {
 		msg := "reading the bus …"
 		if m.err != nil {
-			msg = "could not read the bus: " + m.err.Error() + "\n\nIs agent-bus on your PATH? (" + cli() + ")"
+			msg = "could not read the bus: " + m.err.Error() +
+				"\n\nIs agent-bus on your PATH? (" + cli() + ")" +
+				"\n\nretrying automatically · ctrl+r retry now · q quit"
 		}
 		return lipgloss.Place(m.w, m.h, lipgloss.Center, lipgloss.Center, msg)
 	}

@@ -490,26 +490,39 @@ assert_eq "gone seat with live Herdr terminal keeps its item open" 0 \
 s resolve "$igh" --reason done >/dev/null
 hcs ''
 
-# 1) Moved to live PM + 2) Closed when older than 3d + 3) Role released + 4) Lead pointer follows + 5) One summary fyi + 6) Second pass is a no-op.
-# Set up a gone worker, a gone lane PM on another lane, a gone watch.lead, and a live @lead-tool seat.
+# 1) Moved to live PM (including a reviewed item under review=requester) + 2) Closed when older than 3d + 3) Role released + 4) Guards + 5) One summary fyi + 6) Second pass is a no-op.
 gw1() { AGENT_BUS_LANE=feat seat gw1 claude gonew1 "$@"; }
 gw1 who >/dev/null; GW1=$(addr gw1); age_seat "$GW1" 90000
 gpm() { AGENT_BUS_LANE=stale-lane seat gpm claude gonepm "$@"; }
 gpm role pm --lane stale-lane --force >/dev/null; GPM=$(addr gpm); age_seat "$GPM" 90000
+# Lead-tool owner aged > 1d: must be untouched.
+gld() { seat gld lead gonelead "$@"; }
+gld who >/dev/null; GLD=$(addr gld); age_seat "$GLD" 90000
+# watch.lead seat aged > 1d: must be untouched.
 oldld() { seat oldld claude oldlead "$@"; }
 oldld who >/dev/null; OLDLD=$(addr oldld); age_seat "$OLDLD" 90000
-newld() { seat newld lead newlead "$@"; }
-newld who >/dev/null; NEWLD=$(addr newld)
 printf '{"watch":{"lead":"%s"}}\n' "$OLDLD" >"$AGENT_BUS_HOME/config.json"
+# Exempt seat aged > 1d: must be untouched.
+gex() { AGENT_BUS_LANE=feat seat gex claude goneex "$@"; }
+gex who >/dev/null; GEX=$(addr gex); age_seat "$GEX" 90000
 
 ig_move=$(s post --to "$GW1" --state handoff -m "# move me to PM" | idof)
 ig_old=$(s post --to "$GW1" --state handoff -m "# too old to move" | idof); age_msg "$ig_old" 260000
-# Guard 1: @lead item > 3d and blocked/question item to old watch.lead > 3d never auto-close.
 ig_atlead=$(s post --to @lead --state question -m "# for @lead" | idof); age_msg "$ig_atlead" 260000
-ig_oldld=$(s post --to "$OLDLD" --state question -m "# question for old lead" | idof); age_msg "$ig_oldld" 260000
+ig_leadtool=$(s post --to "$GLD" --state question -m "# for lead-tool seat" | idof); age_msg "$ig_leadtool" 260000
+ig_oldld=$(s post --to "$OLDLD" --state question -m "# question for watch.lead" | idof); age_msg "$ig_oldld" 260000
+ig_peer=$(s post --to claude/remote.cafe --state handoff -m "# on another Mac" | idof); age_msg "$ig_peer" 260000
+ig_watch=$(s post --to watch/supervisor --state question -m "# to watch itself" | idof); age_msg "$ig_watch" 260000
+ig_ex=$(s post --to "$GEX" --state handoff -m "# for exempt seat" | idof)
+# Item older than watch.since: must be untouched.
+ig_presince=$(s post --to "$GW1" --state handoff -m "# before watch.since" | idof)
+now_s=$(date -u +%s)
+age_msg "$ig_presince" 400000
+ig_rev=$(AGENT_BUS_POLICY_REVIEW=requester s post --to "$GW1" --state handoff -m "# reviewed handoff" | idof)
 
+watch_gone() { (cd "$R" && env AGENT_BUS_POLICY_SUPERVISE=on AGENT_BUS_NO_PUSH=0 AGENT_BUS_WATCH_EXEMPT="$GEX" AGENT_BUS_WATCH_SINCE="$((now_s - 300000))" "$BIN" watch --here); }
 fyi_before=$(jq -c 'select(.kind == "msg" and .from == "watch/supervisor" and .state == "fyi")' "$L" | grep -c . || true)
-out=$(watch)
+out=$(watch_gone)
 fyi_after=$(jq -c 'select(.kind == "msg" and .from == "watch/supervisor" and .state == "fyi")' "$L" | grep -c . || true)
 
 # Moved to live PM (post --re <id> --close handed-off, body names gone owner).
@@ -518,6 +531,11 @@ assert_eq "gone owner item (<3d) is handed off to live PM" "$LP_LIVE" "$(jq -r '
 moved_id=$(jq -r '.id // ""' <<<"$moved_row")
 assert_has "handoff note names the gone owner" "$GW1" "$([ -n "$moved_id" ] && cat "$AGENT_BUS_HOME/msg/$moved_id.md" || true)"
 
+# Reviewed item hands off without crashing on bash 3.2 and keeps its reviewer.
+rev_row=$(jq -c --arg id "$ig_rev" 'select(.kind == "msg" and .re == $id and .close == "handed-off")' "$L" | tail -1)
+assert_eq "reviewed item hands off to live PM" "$LP_LIVE" "$(jq -r '.to // ""' <<<"$rev_row")"
+assert_eq "reviewed item keeps its reviewer" "$S" "$(jq -r '.review // ""' <<<"$rev_row")"
+
 # Closed when older than 3 days.
 assert_eq "gone owner item (>3d) is closed as owner gone" "owner gone" \
   "$(jq -r --arg id "$ig_old" 'select(.kind == "resolve" and .msg == $id) | .reason' "$L" | tail -1)"
@@ -525,14 +543,15 @@ assert_eq "gone owner item (>3d) is closed as owner gone" "owner gone" \
 # Role released.
 assert_eq "gone PM role file is released" no "$([ -f "$AGENT_BUS_HOME"/state/roles/*.lane.stale-lane.pm ] && echo yes || echo no)"
 
-# Lead pointer follows most recent live @lead-tool seat.
-assert_eq "watch.lead follows the live lead seat" "$NEWLD" "$(jq -r '.watch.lead // ""' "$AGENT_BUS_HOME/config.json")"
-
-# Guard 1 assertions.
-assert_eq "@lead item (>3d) never auto-closes" 0 \
-  "$(jq -c --arg id "$ig_atlead" 'select(.kind == "resolve" and .msg == $id)' "$L" | grep -c . || true)"
-oldld_row=$(jq -c --arg id "$ig_oldld" 'select(.kind == "msg" and .re == $id and .close == "handed-off")' "$L" | tail -1)
-assert_eq "question for gone watch.lead goes to live lead seat instead of closing" "$NEWLD" "$(jq -r '.to // ""' <<<"$oldld_row")"
+# Untouched guards: @lead, lead-tool, watch.lead, peer/no-local-seat, watch/*, exempt, pre-since.
+is_closed() { jq -c --arg id "$1" 'select((.kind == "resolve" and .msg == $id) or (.kind == "msg" and .re == $id and .close != null))' "$L" | grep -c . || true; }
+assert_eq "@lead item (>3d) never auto-closes" 0 "$(is_closed "$ig_atlead")"
+assert_eq "lead-tool owner item is untouched" 0 "$(is_closed "$ig_leadtool")"
+assert_eq "watch.lead owner item is untouched" 0 "$(is_closed "$ig_oldld")"
+assert_eq "peer-owned / no-local-seat item is untouched" 0 "$(is_closed "$ig_peer")"
+assert_eq "item to watch/* is untouched" 0 "$(is_closed "$ig_watch")"
+assert_eq "exempt owner item is untouched" 0 "$(is_closed "$ig_ex")"
+assert_eq "item older than watch.since is untouched" 0 "$(is_closed "$ig_presince")"
 
 # One summary fyi per pass.
 assert_eq "one summary fyi posted for the pass" 1 "$((fyi_after - fyi_before))"
@@ -545,22 +564,18 @@ assert_has "summary fyi reports roles released" "roles released:" "$fyi_body"
 # Second pass is a no-op.
 fyi_before2=$(jq -c 'select(.kind == "msg" and .from == "watch/supervisor" and .state == "fyi")' "$L" | grep -c . || true)
 ledger_lines_before=$(wc -l <"$L" | tr -d ' ')
-out2=$(watch)
+out2=$(watch_gone)
 fyi_after2=$(jq -c 'select(.kind == "msg" and .from == "watch/supervisor" and .state == "fyi")' "$L" | grep -c . || true)
 ledger_lines_after=$(wc -l <"$L" | tr -d ' ')
 assert_eq "second pass posts no fyi" 0 "$((fyi_after2 - fyi_before2))"
 assert_eq "second pass writes nothing to ledger" "$ledger_lines_before" "$ledger_lines_after"
 
-# Closed when no PM is live (item < 3d), and lead pointer unchanged when no live lead seat exists.
+# Closed when no PM is live (item < 3d).
 rm -f "$AGENT_BUS_HOME"/state/roles/*.pm
-for _lf in "$AGENT_BUS_HOME"/seats/lead_*.json; do
-  [ -f "$_lf" ] && jq -c '.epoch -= 90000' "$_lf" >"$_lf.t" && mv "$_lf.t" "$_lf"
-done
 ig_nopm=$(s post --to "$GW1" --state handoff -m "# no live pm" | idof)
-watch >/dev/null
+watch_gone >/dev/null
 assert_eq "gone owner item (<3d) with no live PM closes as owner gone" "owner gone" \
   "$(jq -r --arg id "$ig_nopm" 'select(.kind == "resolve" and .msg == $id) | .reason' "$L" | tail -1)"
-assert_eq "watch.lead stays unchanged when no live lead seat exists" "$NEWLD" "$(jq -r '.watch.lead // ""' "$AGENT_BUS_HOME/config.json")"
 rm -f "$AGENT_BUS_HOME/config.json"
 
 # --- status and wait ---

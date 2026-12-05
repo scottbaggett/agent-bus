@@ -993,7 +993,7 @@ if command -v node >/dev/null 2>&1 && node -e 'process.exit(+process.versions.no
   out=$( { echo start; echo "sh touch $PIW/fail"; topi "--state handoff -m '# after a failure'"; echo "wait 700"; echo "sh rm $PIW/fail"; echo "wait 900"; echo "shutdown reload"; } | pidrive pi-sess-1)
   assert_has "a failed poll is retried on a later tick" "after a failure" "$(grep agent-bus-wake <<<"$out")"
   # A wake Pi never puts in the session is sent again, then acked.
-  out=$( { echo start; echo drop-next; topi "--state handoff -m '# dropped once'"; echo "wait 2000"; echo "shutdown reload"; } | pidrive pi-sess-1)
+  out=$( { echo start; echo drop-next; topi "--state handoff -m '# dropped once'"; echo "wait 5000"; echo "shutdown reload"; } | pidrive pi-sess-1)
   assert_eq "a wake that never arrived is sent again" 2 "$(grep -c 'dropped once' <<<"$out")"
   assert_eq "and once it arrives, it is read" "{}" "$(pihook pi-sess-1)"
   # Reload keeps the seat; quitting stands it down.
@@ -1061,12 +1061,12 @@ class H(http.server.BaseHTTPRequestHandler):
         self.send_response(int(os.environ.get('FAKE_HTTP_STATUS', '200')))
         self.end_headers()
     def log_message(self, *a): pass
-s = http.server.HTTPServer(('127.0.0.1', 0), H)
+import socketserver; s = socketserver.TCPServer(('127.0.0.1', 0), H)  # HTTPServer's getfqdn() hangs on CI DNS
 (d / 'port').write_text(str(s.server_address[1]))
 s.serve_forever()
 PY
   GROK_SRV=$!
-  for _i in 1 2 3 4 5 6 7 8 9 10; do [ -f "$GROOKD/port" ] && break; sleep 0.1; done
+  for _i in $(seq 100); do [ -f "$GROOKD/port" ] && break; sleep 0.1; done
   GROK_PORT=$(cat "$GROOKD/port")
   GROK_URL="http://127.0.0.1:$GROK_PORT/hook"
 
@@ -1324,7 +1324,7 @@ rm -f "$_cst2"
 # --- #4: grok webhook secret file ---
 if command -v python3 >/dev/null && command -v curl >/dev/null; then
   _GSD=$(mktemp -d)
-  python3 - "$_GSD" <<'PY' &
+  python3 - "$_GSD" 2>"$_GSD/stderr" <<'PY' &
 import http.server, json, os, pathlib, sys
 d = pathlib.Path(sys.argv[1])
 class H(http.server.BaseHTTPRequestHandler):
@@ -1335,12 +1335,13 @@ class H(http.server.BaseHTTPRequestHandler):
         (d / 'requests.jsonl').open('a').write(json.dumps(rec) + '\n')
         self.send_response(200); self.end_headers()
     def log_message(self, *a): pass
-s = http.server.HTTPServer(('127.0.0.1', 0), H)
+import socketserver; s = socketserver.TCPServer(('127.0.0.1', 0), H)  # HTTPServer's getfqdn() hangs on CI DNS
 (d / 'port').write_text(str(s.server_address[1]))
 s.serve_forever()
 PY
   _GSRV=$!
-  for _i in $(seq 10); do [ -f "$_GSD/port" ] && break; sleep 0.1; done
+  for _i in $(seq 100); do [ -f "$_GSD/port" ] && break; sleep 0.1; done
+  [ -f "$_GSD/port" ] || { echo "grok secret test server never started:"; cat "$_GSD/stderr"; ps -p $! -o pid,stat,etime,command; }
   _GSD_URL="http://127.0.0.1:$(cat "$_GSD/port")/hook"
 
   # Register with a secret; token value should be stored in secrets file.

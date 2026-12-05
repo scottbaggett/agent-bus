@@ -352,6 +352,39 @@ sys.exit(int(os.environ.get('FAKE_QUEUE_EXIT', '0')))
         self.assertEqual(json.loads(self.cmd('codex','status').stdout)['mode'],'disabled')
         self.assertEqual(json.loads(Path(str(cfg)+'.agent-bus.bak').read_text()),original)
 
+    def test_failed_notice_does_not_suppress_later_packet(self):
+        target = self.enable()
+        self.post(target, 'first', extra={'FAKE_QUEUE_EXIT': '7'})
+        self.assertEqual(self.rows('delivery')[-1]['status'], 'failed')
+        self.post(target, 'second', extra={'FAKE_QUEUE_EXIT': '0'})
+        self.assertEqual(self.rows('delivery')[-1]['status'], 'queued')
+        self.assertEqual(len(self.requests()), 2)
+
+    def test_session_end_cleans_up_after_cwd_removed(self):
+        wt = self.home / 'ephemeral-wt'; wt.mkdir()
+        self.hook('SessionStart', cwd=wt)
+        self.cmd('role', 'pm', extra={'AGENT_BUS_WT': wt.name})
+        self.cmd('claim', str(wt / 'file.txt'), extra={'AGENT_BUS_WT': wt.name})
+        wt.rmdir()
+        self.hook('SessionEnd', cwd=wt)
+        self.assertEqual(list((self.home / 'bus/seats').glob('codex_*.json')), [])
+        self.assertEqual(list((self.home / 'bus/claims').glob('*.json')), [])
+        self.assertEqual(list((self.home / 'bus/state/roles').glob('*.pm')), [])
+
+    def test_two_worktrees_share_notice_suppression_and_read_reset(self):
+        first = self.enable()
+        self.cmd('codex', 'enable', extra={'AGENT_BUS_WT': 'second'})
+        second = next(r['addr'] for r in (json.loads(p.read_text()) for p in (self.home / 'bus/seats').glob('codex_*.json'))
+                      if r['wt'] == 'second')
+        self.post(first, 'for-first')
+        self.post(second, 'for-second')
+        self.assertEqual(len(self.requests()), 1)
+        self.assertEqual(self.rows('delivery')[-1]['status'], 'already_notified')
+        self.cmd('read')
+        self.post(second, 'after-read')
+        self.assertEqual(self.rows('delivery')[-1]['status'], 'queued')
+        self.assertEqual(len(self.requests()), 2)
+
 
 if __name__ == '__main__':
     unittest.main()

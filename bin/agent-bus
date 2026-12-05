@@ -39,7 +39,7 @@ if [ "${1:-}" = stop-hook ] && [ "${AGENT_BUS_TOOL:-}" = opencode ] && [ -n "${O
   printf '%s\n' "$_poll_now" >"$_poll_file" 2>/dev/null || true
 fi
 
-VERSION="0.6.0"
+VERSION="0.7.0"
 
 BUS="${AGENT_BUS_HOME:-$HOME/.agents/bus}"
 LEDGER="$BUS/ledger.jsonl"

@@ -1066,7 +1066,7 @@ s = http.server.HTTPServer(('127.0.0.1', 0), H)
 s.serve_forever()
 PY
   GROK_SRV=$!
-  for _i in 1 2 3 4 5 6 7 8 9 10; do [ -f "$GROOKD/port" ] && break; sleep 0.1; done
+  for _i in $(seq 100); do [ -f "$GROOKD/port" ] && break; sleep 0.1; done
   GROK_PORT=$(cat "$GROOKD/port")
   GROK_URL="http://127.0.0.1:$GROK_PORT/hook"
 
@@ -1340,7 +1340,7 @@ s = http.server.HTTPServer(('127.0.0.1', 0), H)
 s.serve_forever()
 PY
   _GSRV=$!
-  for _i in $(seq 10); do [ -f "$_GSD/port" ] && break; sleep 0.1; done
+  for _i in $(seq 100); do [ -f "$_GSD/port" ] && break; sleep 0.1; done
   _GSD_URL="http://127.0.0.1:$(cat "$_GSD/port")/hook"
 
   # Register with a secret; token value should be stored in secrets file.

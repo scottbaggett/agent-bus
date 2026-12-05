@@ -3192,7 +3192,7 @@ watch_gone_owners() {
   local gitems row id owner lane st epoch subj has_rev target
   local moved_targets='' closed_count=0
 
-  # A. Open work items owned by local seats gone > gone_after (one jq pass).
+  # A. Open work items owned by seats gone > gone_after (one jq pass).
   gitems=$(lq 'closed($L) as $c | file_map($L) as $fm
     | $L[] | select(.kind == "msg" and sup and same_repo($me)
                     and ((.probe // false) | not) and (.alert // null) == null
@@ -3206,11 +3206,15 @@ watch_gone_owners() {
              and ($o | startswith("lead/") | not) and ($o | startswith("watch/") | not)
              and ($peerseats | any(.addr == $o or .scope == $o) | not))
     | [$seats[] | select(.addr == $o or ((((.tool // "") + "/" + (.wt // "")) == $o) and .repo_id == $m.repo_id))] as $os
-    | select(($os | length) > 0)
-    | select($os | any([.addr, ((.tool // "") + "/" + (.wt // "")), (.tool // "")] | any(. as $k | $ex | index($k))) | not)
-    | select($os | any(.live or .has_term or ((.session // "local") as $s | (.tool // "") as $t
-               | $s != "" and $s != "local" and ($seats | any(.session == $s and .tool == $t and (.live or .has_term))))) | not)
-    | select(($now - ($os | map(.last_seen) | max)) >= $gone_after)
+    | select(if ($os | length) > 0 then
+               ($os | any([.addr, ((.tool // "") + "/" + (.wt // "")), (.tool // "")] | any(. as $k | $ex | index($k))) | not)
+               and ($os | any(.live or .has_term or ((.session // "local") as $s | (.tool // "") as $t
+                     | $s != "" and $s != "local" and ($seats | any(.session == $s and .tool == $t and (.live or .has_term))))) | not)
+               and (($now - ($os | map(.last_seen) | max)) >= $gone_after)
+             else
+               ([$o, ($o | sub("\\.[^./]+$"; "")), ($o | split("/")[0])] | any(. as $k | $ex | index($k)) | not)
+               and (($now - (.epoch // 0)) >= $gone_after)
+             end)
     | {id, owner: $o, lane, state, epoch: (.epoch // 0), subject: (.subject // ""),
        has_rev: (if (.review // "") != "" then 1 else 0 end),
        addrs: [$os[].addr], sockets: [$os[].socket // empty | select(. != "")]}' \
@@ -3218,8 +3222,10 @@ watch_gone_owners() {
     --arg lead "$lead" --argjson since "$since" --argjson now "$now" --argjson gone_after "$gone_after")
   while IFS= read -r row; do
     [ -n "$row" ] || continue
+    owner=$(jq -r .owner <<<"$row")
+    peer_of_seat "$owner" >/dev/null 2>&1 && continue
     watch_candidate_live "$row" && continue
-    id=$(jq -r .id <<<"$row"); owner=$(jq -r .owner <<<"$row"); lane=$(jq -r .lane <<<"$row")
+    id=$(jq -r .id <<<"$row"); lane=$(jq -r .lane <<<"$row")
     st=$(jq -r .state <<<"$row"); epoch=$(jq -r .epoch <<<"$row")
     subj=$(jq -r .subject <<<"$row"); has_rev=$(jq -r .has_rev <<<"$row")
     local close_note=''
@@ -3909,8 +3915,8 @@ cmd_watch() {
     --uninstall) watch_uninstall; return ;;
     --status)
       printf 'supervise: %s (policy supervise=on|off; flip it in %s)\n' "$(policy_get supervise)" "$BUS/config.json"
-      printf 'wake after %ss, stale after %ss, items older than %ss left to triage, lead alerts to %s\n' \
-        "$(watch_conf wake_after 600)" "$(watch_conf stale_after 1200)" "$(watch_conf max_age 86400)" "$(watch_conf lead @lead)"
+      printf 'wake after %ss, stale after %ss, gone after %ss, items older than %ss left to triage, lead alerts to %s\n' \
+        "$(watch_conf wake_after 600)" "$(watch_conf stale_after 1200)" "$(watch_conf gone_after 86400)" "$(watch_conf max_age 86400)" "$(watch_conf lead @lead)"
       [ -f "$HOME/Library/LaunchAgents/$WATCH_LABEL.plist" ] && printf 'launchd: installed (%s)\n' "$WATCH_LABEL" || printf 'launchd: not installed (agent-bus watch --install)\n'
       watch_get '{tracked: ((.items // {}) | length), stale: ((.seats // {}) | keys), dark_lanes: ((.dark // {}) | keys)}'
       return ;;

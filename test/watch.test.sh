@@ -511,7 +511,12 @@ ig_old=$(s post --to "$GW1" --state handoff -m "# too old to move" | idof); age_
 ig_atlead=$(s post --to @lead --state question -m "# for @lead" | idof); age_msg "$ig_atlead" 260000
 ig_leadtool=$(s post --to "$GLD" --state question -m "# for lead-tool seat" | idof); age_msg "$ig_leadtool" 260000
 ig_oldld=$(s post --to "$OLDLD" --state question -m "# question for watch.lead" | idof); age_msg "$ig_oldld" 260000
+# Peer seat on a linked Mac: known to peer_of_seat, must be untouched.
+printf 'other.local\n' >"$AGENT_BUS_HOME/state/peers"
+printf '[{"addr":"claude/remote.cafe","tool":"claude","wt":"remote","repo_id":"other"}]\n' >"$AGENT_BUS_HOME/state/peer.other.local.seats.json"
 ig_peer=$(s post --to claude/remote.cafe --state handoff -m "# on another Mac" | idof); age_msg "$ig_peer" 260000
+# Owner with no local seat row (gc/Codex SessionEnd deleted it) and no peer: must be handled by item age.
+ig_norow=$(s post --to claude/gcdeleted.dead --state handoff -m "# seat file deleted" | idof); age_msg "$ig_norow" 90000
 ig_watch=$(s post --to watch/supervisor --state question -m "# to watch itself" | idof); age_msg "$ig_watch" 260000
 ig_ex=$(s post --to "$GEX" --state handoff -m "# for exempt seat" | idof)
 # Item older than watch.since: must be untouched.
@@ -543,12 +548,17 @@ assert_eq "gone owner item (>3d) is closed as owner gone" "owner gone" \
 # Role released.
 assert_eq "gone PM role file is released" no "$([ -f "$AGENT_BUS_HOME"/state/roles/*.lane.stale-lane.pm ] && echo yes || echo no)"
 
-# Untouched guards: @lead, lead-tool, watch.lead, peer/no-local-seat, watch/*, exempt, pre-since.
+# Owner with no local seat row and no peer is handled (aged > 1d, < 3d -> handed off to live PM).
+norow_row=$(jq -c --arg id "$ig_norow" 'select(.kind == "msg" and .re == $id and .close == "handed-off")' "$L" | tail -1)
+assert_eq "gone owner with no seat row and no peer is handed off to live PM" "$LP_LIVE" "$(jq -r '.to // ""' <<<"$norow_row")"
+
+# Untouched guards: @lead, lead-tool, watch.lead, peer-owned, watch/*, exempt, pre-since.
 is_closed() { jq -c --arg id "$1" 'select((.kind == "resolve" and .msg == $id) or (.kind == "msg" and .re == $id and .close != null))' "$L" | grep -c . || true; }
 assert_eq "@lead item (>3d) never auto-closes" 0 "$(is_closed "$ig_atlead")"
 assert_eq "lead-tool owner item is untouched" 0 "$(is_closed "$ig_leadtool")"
 assert_eq "watch.lead owner item is untouched" 0 "$(is_closed "$ig_oldld")"
-assert_eq "peer-owned / no-local-seat item is untouched" 0 "$(is_closed "$ig_peer")"
+assert_eq "owner known to a peer is untouched" 0 "$(is_closed "$ig_peer")"
+rm -f "$AGENT_BUS_HOME/state/peers" "$AGENT_BUS_HOME/state/peer.other.local.seats.json"
 assert_eq "item to watch/* is untouched" 0 "$(is_closed "$ig_watch")"
 assert_eq "exempt owner item is untouched" 0 "$(is_closed "$ig_ex")"
 assert_eq "item older than watch.since is untouched" 0 "$(is_closed "$ig_presince")"
@@ -580,6 +590,7 @@ rm -f "$AGENT_BUS_HOME/config.json"
 
 # --- status and wait ---
 assert_has "watch --status says it is off" "supervise: off" "$(cd "$R" && "$BIN" watch --status)"
+assert_has "watch --status prints gone_after" "gone after 86400s" "$(cd "$R" && "$BIN" watch --status)"
 assert_has "wait rejects nonsense" "takes 30m" "$(cd "$R" && "$BIN" wait --until soon 2>&1 || true)"
 
 printf '\n%d passed, %d failed\n' "$pass" "$fail"

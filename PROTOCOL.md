@@ -507,7 +507,22 @@ own channel, exactly as `post` does.
   that counts as activity until then. Its PM gets one alert; `who` marks it
   `STALE (watch)`. Its claims move to `archive/claims/` only when its
   worktree is clean; with uncommitted changes they stay, so nobody edits over
-  unsaved work. A gone seat's claims move aside. Work is never reassigned.
+  unsaved work. A gone seat's claims move aside. Stale seats' work is never reassigned.
+- **Gone owners.** In each pass, for any seat gone longer than `watch.gone_after`
+  (86400s, judged by its seat file's last-seen time or the item's age if the
+  seat file was removed by `gc` or Codex `SessionEnd`):
+  - Open work items it owns (newer than `watch.since`) are handed off to the
+    nearest live lane PM or repo PM via `post --re <id> --close handed-off`,
+    with a one-line note naming the gone owner and keeping any existing `review`
+    gate. Items older than 3 days, or with no live PM, close with reason
+    `owner gone`.
+  - Repo and lane PM roles held by the gone seat are released.
+  - Skipped: `@lead`, `watch.lead`, `lead/*`, `watch/*`, Grok bots,
+    `watch.exempt`, owners known to a linked Mac (`peer_of_seat`), and seats
+    with a live Herdr terminal, live sibling session, live Claude socket, or
+    declared wait.
+  - The lead receives one summary `fyi` per pass when anything changed; a second
+    pass is a no-op.
 - **Dark lanes.** A lane whose PM is not live is listed for the lead.
   `agent-bus lane <lane> park` (or `lane park <lane>`) silences it until a PM
   takes the role again. The seat named in `watch.lead` may change any lane's
@@ -539,8 +554,9 @@ own channel, exactly as `post` does.
   closed, active again or has a PM.
 
 Settings: `~/.agents/bus/config.json` `{"watch": {"wake_after": 600,
-"stale_after": 1200, "max_age": 86400, "lead": "@lead", "no_type": ["t1c"]}}`, or
-`AGENT_BUS_WATCH_WAKE_AFTER`, `AGENT_BUS_WATCH_STALE_AFTER`,
+"stale_after": 1200, "gone_after": 86400, "max_age": 86400, "lead": "@lead",
+"no_type": ["t1c"]}}`, or `AGENT_BUS_WATCH_WAKE_AFTER`,
+`AGENT_BUS_WATCH_STALE_AFTER`, `AGENT_BUS_WATCH_GONE_AFTER`,
 `AGENT_BUS_WATCH_MAX_AGE`, `AGENT_BUS_WATCH_LEAD`, `AGENT_BUS_WATCH_NO_TYPE`
 (comma-separated). `no_type` lists Herdr terminals or seats a person types in;
 they are woken by their host's own channel (the Claude socket), never typed into. `lead` may be a seat

@@ -94,27 +94,23 @@ def _write_json(path, data):
             os.unlink(temporary)
 
 
-def clear_notified(path, thread_path=None):
-    for p in [path, *([thread_path] if thread_path else [])]:
-        with state_lock(p):
-            if p.exists():
-                state = json.loads(p.read_text())
-                if state.pop("notified_at", None) is not None:
-                    _write_json(p, state)
+def clear_notified(thread_path):
+    with state_lock(thread_path):
+        if thread_path.exists():
+            state = json.loads(thread_path.read_text())
+            if state.pop("notified_at", None) is not None:
+                _write_json(thread_path, state)
 
 
-def reserve(path, packet, budget, binary, thread_path=None):
-    with contextlib.ExitStack() as stack:
-        stack.enter_context(state_lock(path))
-        if thread_path:
-            stack.enter_context(state_lock(thread_path))
+def reserve(path, packet, budget, binary, thread_path):
+    with state_lock(path), state_lock(thread_path):
         state = json.loads(path.read_text()) if path.exists() else {}
         if state.get("codex_queue") != binary:
             return "disabled"
         attempts = state.get("codex_attempts", [])
         if packet in attempts:
             return "already_attempted"
-        tstate = json.loads(thread_path.read_text()) if thread_path and thread_path.exists() else {}
+        tstate = json.loads(thread_path.read_text()) if thread_path.exists() else {}
         # One "check your inbox" notice covers every packet until the chat reads.
         # Notices queued during a long turn used to fire as a burst afterwards,
         # each to an inbox the first one had already emptied.
@@ -125,15 +121,13 @@ def reserve(path, packet, budget, binary, thread_path=None):
             return "already_notified"
         if budget > 0 and state.get("wakes", 0) >= budget:
             return "budget_exhausted"
-        state["notified_at"] = now
         # Reserve before submitting. An interrupted/ambiguous submission is never
         # automatically retried; queue acceptance does not mark anything read.
         state["codex_attempts"] = (attempts + [packet])[-500:]
         state["wakes"] = state.get("wakes", 0) + 1
         _write_json(path, state)
-        if thread_path:
-            tstate["notified_at"] = now
-            _write_json(thread_path, tstate)
+        tstate["notified_at"] = now
+        _write_json(thread_path, tstate)
     return None
 
 
@@ -154,10 +148,10 @@ def submit(binary, thread, state, packet, budget):
         try:
             status, code, detail = run([binary, "queue", "--thread", thread, "--message", NOTICE], 10)
         except OSError:
-            clear_notified(path, thread_path)
+            clear_notified(thread_path)
             raise
         if status == "failed":
-            clear_notified(path, thread_path)
+            clear_notified(thread_path)
         return {"status": status, "exit_code": code, "detail": detail}
 
 

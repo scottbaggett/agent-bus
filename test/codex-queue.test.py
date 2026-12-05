@@ -197,8 +197,9 @@ sys.exit(int(os.environ.get('FAKE_QUEUE_EXIT', '0')))
         st=json.loads(self.state().read_text()); st['read_at']=10**12
         self.state().write_text(json.dumps(st))
         outcomes=[]
+        thread_state = self.home / 'bus/state' / f'codex-thread-{self.thread}.json'
         def reserve(n):
-            outcomes.append(adapter.reserve(self.state(),str(n),3,str(self.fake.resolve())))
+            outcomes.append(adapter.reserve(self.state(), str(n), 3, str(self.fake.resolve()), thread_state))
         threads=[threading.Thread(target=reserve,args=(i,)) for i in range(8)]
         for thread in threads: thread.start()
         for thread in threads: thread.join()
@@ -384,6 +385,15 @@ sys.exit(int(os.environ.get('FAKE_QUEUE_EXIT', '0')))
         self.post(second, 'after-read')
         self.assertEqual(self.rows('delivery')[-1]['status'], 'queued')
         self.assertEqual(len(self.requests()), 2)
+
+    def test_non_uuid_codex_read_skips_thread_state(self):
+        bad_session = 'not-a-uuid/slash'
+        self.cmd('heartbeat', session=bad_session)
+        seat = next(json.loads(p.read_text())['addr'] for p in (self.home / 'bus/seats').glob('codex_*.json'))
+        self.post(seat, 'hello')
+        result = self.cmd('read', session=bad_session)
+        self.assertEqual(result.stderr, '')
+        self.assertEqual(list((self.home / 'bus/state').glob('codex-thread-*')), [])
 
 
 if __name__ == '__main__':

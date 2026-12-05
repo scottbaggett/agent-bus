@@ -19,7 +19,7 @@ def main():
         session = event['session_id']
         uuid.UUID(session)
         cwd = Path(event['cwd'])
-        if not cwd.is_absolute() or not cwd.is_dir():
+        if not cwd.is_absolute() or (name != 'SessionEnd' and not cwd.is_dir()):
             return
         env = os.environ.copy()
         # The current host payload wins over inherited parent-session identity.
@@ -33,7 +33,7 @@ def main():
             env['AGENT_BUS_ACTIVITY'] = activity
         result = subprocess.run([str(Path(sys.argv[1]).resolve()), 'codex',
                                  'end' if name == 'SessionEnd' else 'sync'],
-                                env=env, cwd=cwd, stdout=subprocess.PIPE,
+                                env=env, cwd=cwd if cwd.is_dir() else Path('/'), stdout=subprocess.PIPE,
                                 stderr=subprocess.PIPE, text=True,
                                 timeout=2.5 if name == 'SessionEnd' else 18)
         if result.returncode:

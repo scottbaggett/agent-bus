@@ -83,19 +83,44 @@ def state_lock(path):
         os.close(fd)
 
 
-def reserve(path, packet, budget, binary):
-    with state_lock(path):
+def _write_json(path, data):
+    fd, temporary = tempfile.mkstemp(dir=path.parent, prefix=path.name + ".")
+    try:
+        with os.fdopen(fd, "w") as stream:
+            json.dump(data, stream)
+        os.replace(temporary, path)
+    finally:
+        if os.path.exists(temporary):
+            os.unlink(temporary)
+
+
+def clear_notified(path, thread_path=None):
+    for p in [path, *([thread_path] if thread_path else [])]:
+        with state_lock(p):
+            if p.exists():
+                state = json.loads(p.read_text())
+                if state.pop("notified_at", None) is not None:
+                    _write_json(p, state)
+
+
+def reserve(path, packet, budget, binary, thread_path=None):
+    with contextlib.ExitStack() as stack:
+        stack.enter_context(state_lock(path))
+        if thread_path:
+            stack.enter_context(state_lock(thread_path))
         state = json.loads(path.read_text()) if path.exists() else {}
         if state.get("codex_queue") != binary:
             return "disabled"
         attempts = state.get("codex_attempts", [])
         if packet in attempts:
             return "already_attempted"
+        tstate = json.loads(thread_path.read_text()) if thread_path and thread_path.exists() else {}
         # One "check your inbox" notice covers every packet until the chat reads.
         # Notices queued during a long turn used to fire as a burst afterwards,
         # each to an inbox the first one had already emptied.
         now = int(time.time())
-        notified, read = state.get("notified_at", 0), state.get("read_at", 0)
+        notified = max(state.get("notified_at", 0), tstate.get("notified_at", 0))
+        read = max(state.get("read_at", 0), tstate.get("read_at", 0))
         if notified > read and now - notified < NOTICE_FRESH_SECS:
             return "already_notified"
         if budget > 0 and state.get("wakes", 0) >= budget:
@@ -105,31 +130,34 @@ def reserve(path, packet, budget, binary):
         # automatically retried; queue acceptance does not mark anything read.
         state["codex_attempts"] = (attempts + [packet])[-500:]
         state["wakes"] = state.get("wakes", 0) + 1
-        fd, temporary = tempfile.mkstemp(dir=path.parent, prefix=path.name + ".")
-        try:
-            with os.fdopen(fd, "w") as stream:
-                json.dump(state, stream)
-            os.replace(temporary, path)
-        finally:
-            if os.path.exists(temporary):
-                os.unlink(temporary)
+        _write_json(path, state)
+        if thread_path:
+            tstate["notified_at"] = now
+            _write_json(thread_path, tstate)
     return None
 
 
 def submit(binary, thread, state, packet, budget):
     uuid.UUID(thread)
     path = Path(state)
-    # Serialize submissions to one seat without blocking concurrent posts.
+    thread_path = path.parent / f"codex-thread-{thread}.json"
+    # Serialize submissions to one thread without blocking concurrent posts.
     # flock is released even if the sender is killed.
-    with open(str(path) + ".queue-lock", "a") as lock:
+    with open(str(thread_path) + ".queue-lock", "a") as lock:
         try:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
             return {"status": "busy", "detail": "another notice is being submitted; packet remains unread"}
-        skipped = reserve(path, packet, int(budget), binary)
+        skipped = reserve(path, packet, int(budget), binary, thread_path)
         if skipped:
             return {"status": skipped}
-        status, code, detail = run([binary, "queue", "--thread", thread, "--message", NOTICE], 10)
+        try:
+            status, code, detail = run([binary, "queue", "--thread", thread, "--message", NOTICE], 10)
+        except OSError:
+            clear_notified(path, thread_path)
+            raise
+        if status == "failed":
+            clear_notified(path, thread_path)
         return {"status": status, "exit_code": code, "detail": detail}
 
 

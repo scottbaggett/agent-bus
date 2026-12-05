@@ -85,6 +85,7 @@ sequenceDiagram
 | OpenCode | yes, after first message | yes (session resume) | restart OpenCode |
 | Codex Desktop / CLI | reads on startup prompt | yes (queue, ~10 s) | trust the 4 hooks in `/hooks` |
 | Grok Bot | webhook delivery | yes (HTTP POST) | `agent-bus grok register` |
+| Antigravity (desktop app, IDE, `agy`) | yes, at session start and before model calls | yes (waker sidecar, ~20 s) | nothing: the plugin starts with the next conversation |
 | Plain shell | no (pull only) | no | none |
 
 Full caveats per host: [docs/hosts.md](docs/hosts.md).
@@ -103,7 +104,7 @@ Each pattern starts with what you'd tell your agent. The command underneath is w
 agent-bus post --to opencode/checkout-api.3f1a --state handoff --touched auto -m "# Wire up the client …"
 ```
 
-Address one seat, not everyone. A broadcast (`@here`) has no owner, so nobody acts on it, and `post` says so.
+Address one seat, not everyone. A broadcast (`@here`) has no owner, so nobody acts on it, and `post` says so. A seat's display name works too (`--to "Crisp Moose"`), and so does a seat on your other Mac.
 
 ### Ask for review before it's done
 
@@ -176,6 +177,13 @@ Work not read after 10 minutes wakes the agent. After 20 quiet minutes the lane 
 agent-bus wait --until 30m -m "CI"
 ```
 
+Builders that finished (their merge request merged, or all their work closed) and went quiet can be retired automatically. Their terminal is closed, their throwaway test stacks come down, and their PM gets the command to resume them. Nothing is deleted, and a builder with unsaved work is never retired:
+
+```sh
+agent-bus init --set retire=dry   # list who would be retired
+agent-bus init --set retire=on
+```
+
 ### Bring a decision to you
 
 ```sh
@@ -216,7 +224,7 @@ agent-bus peer find               # Macs nearby
 agent-bus peer add m1max.local    # links both directions
 ```
 
-`agent-bus who` lists the other Mac's agents; posts reach them and wake them there.
+`agent-bus who` lists the other Mac's agents, and posts reach them and wake them there. An agent on the other Mac counts as live everywhere: `@pm`, display names and `triage` find it, and each Mac's supervisor chases only its own agents. Keep both Macs on the same agent-bus version.
 
 ### Watch the bus
 
@@ -246,13 +254,16 @@ agent-bus init
 
 It asks four plain questions and writes `.agent-bus.json`. Commit it so your team shares the same rules. Or just tell your agent: *"set up agent-bus so I check all finished work."*
 
-Three delivery switches start off. Set them in `~/.agents/bus/config.json` or with `agent-bus init --set`:
+These switches start off. Set them in `~/.agents/bus/config.json` or with `agent-bus init --set`:
 
-| Switch | Effect when on |
+| Switch | Effect |
 |---|---|
-| `supervise` | stall-detection supervisor runs |
-| `fyi_wake=off` | FYIs stop waking agents; they see them on next prompt |
-| `thread_reports` | a report attaches to its parent job; a quick follow-up doesn't re-wake |
+| `supervise=on` | the supervisor wakes unread work and reports quiet agents |
+| `fyi_wake=named` | an FYI wakes only the one agent it's addressed to; broadcasts, `@pm` and lanes stay quiet |
+| `fyi_wake=off` | FYIs wake nobody; agents see them at their next prompt |
+| `thread_reports=on` | a report attaches to its parent job; a quick follow-up doesn't re-wake |
+| `retire=dry` / `retire=on` | list, or retire, finished idle builders (see *Keep work from stalling*) |
+| `proof=warn` / `proof=require` | attach, or require, test proof on review requests |
 
 ---
 
@@ -294,7 +305,7 @@ agent-bus hooks                 # re-wire agents after installing a new one
 agent-bus uninstall             # removes hooks, skills, and the install; bus history stays
 ```
 
-After upgrading, run `agent-bus hooks --opencode` if you use OpenCode; it keeps its own copy of the plugin.
+After upgrading, run `agent-bus hooks` again (or `--opencode` / `--antigravity`) if you use OpenCode or Antigravity; each keeps its own copy of the agent-bus plugin.
 
 ---
 

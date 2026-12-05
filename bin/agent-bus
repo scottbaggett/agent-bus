@@ -183,6 +183,8 @@ resolve_identity() {
     if [ -n "${CLAUDECODE:-}" ]; then TOOL=claude
     elif [ -n "${OPENCODE:-}${OPENCODE_SESSION_ID:-}" ]; then TOOL=opencode
     elif [ -n "${CODEX_THREAD_ID:-}" ]; then TOOL=codex
+    # Antigravity hands every command its agent runs the conversation's id.
+    elif [ -n "${ANTIGRAVITY_CONVERSATION_ID:-}" ]; then TOOL=antigravity
     else TOOL=$(ancestor_tool); fi
   fi
   TOP=$(git rev-parse --show-toplevel 2>/dev/null || true)
@@ -212,6 +214,10 @@ resolve_identity() {
   case "$TOOL" in
     opencode) SESSION="${AGENT_BUS_SESSION:-${OPENCODE_SESSION_ID:-local}}" ;;
     codex) SESSION="${AGENT_BUS_SESSION:-${CODEX_THREAD_ID:-local}}" ;;
+    # One Antigravity conversation is one agent, wherever it runs commands:
+    # its seats share the conversation id, so packets to any of them reach
+    # it (in its hooks, and in its own reads from any folder).
+    antigravity) SESSION="${AGENT_BUS_SESSION:-${ANTIGRAVITY_CONVERSATION_ID:-local}}" ;;
     claude) SESSION="${AGENT_BUS_SESSION:-${CLAUDE_CODE_SESSION_ID:-local}}" ;;
     *) SESSION="${AGENT_BUS_SESSION:-local}" ;;
   esac
@@ -4893,7 +4899,7 @@ if [ "$cmd" = antigravity-hook ]; then
   cwd=$(jq -r '.cwd // (.workspacePaths // [])[0] // empty' <<<"$in" 2>/dev/null || true)
   conv=$(jq -r '.conversationId // empty' <<<"$in" 2>/dev/null | tr -cd 'A-Za-z0-9_-' || true)
   [ -n "$cwd" ] && [ -d "$cwd" ] && cd "$cwd" 2>/dev/null || true
-  export AGENT_BUS_TOOL=antigravity AGENT_BUS_VIA=hook AGENT_BUS_SESSION=local
+  export AGENT_BUS_TOOL=antigravity AGENT_BUS_VIA=hook AGENT_BUS_SESSION="${conv:-local}"
   inject() { if [ -n "$1" ]; then jq -nc --arg t "$1" '{injectSteps: [{systemMessage: {systemMessage: $t}}]}'; else printf '{}\n'; fi; }
   case "$ev" in
     session-start)

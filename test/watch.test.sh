@@ -558,7 +558,6 @@ assert_eq "@lead item (>3d) never auto-closes" 0 "$(is_closed "$ig_atlead")"
 assert_eq "lead-tool owner item is untouched" 0 "$(is_closed "$ig_leadtool")"
 assert_eq "watch.lead owner item is untouched" 0 "$(is_closed "$ig_oldld")"
 assert_eq "owner known to a peer is untouched" 0 "$(is_closed "$ig_peer")"
-rm -f "$AGENT_BUS_HOME/state/peers" "$AGENT_BUS_HOME/state/peer.other.local.seats.json"
 assert_eq "item to watch/* is untouched" 0 "$(is_closed "$ig_watch")"
 assert_eq "exempt owner item is untouched" 0 "$(is_closed "$ig_ex")"
 assert_eq "item older than watch.since is untouched" 0 "$(is_closed "$ig_presince")"
@@ -586,7 +585,7 @@ ig_nopm=$(s post --to "$GW1" --state handoff -m "# no live pm" | idof)
 watch_gone >/dev/null
 assert_eq "gone owner item (<3d) with no live PM closes as owner gone" "owner gone" \
   "$(jq -r --arg id "$ig_nopm" 'select(.kind == "resolve" and .msg == $id) | .reason' "$L" | tail -1)"
-rm -f "$AGENT_BUS_HOME/config.json"
+rm -f "$AGENT_BUS_HOME/config.json" "$AGENT_BUS_HOME/state/peers" "$AGENT_BUS_HOME/state/peer.other.local.seats.json"
 
 # --- status and wait ---
 assert_has "watch --status says it is off" "supervise: off" "$(cd "$R" && "$BIN" watch --status)"

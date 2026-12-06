@@ -2067,8 +2067,8 @@ check_closable() {
     | if $m == null then "missing" elif $c[$id] then "closed"
       elif is_lead($me) or ($m | authored($me) or gets($me) or (same_repo($me) and pm_for($me))) then "ok"
       else "no" end' --arg id "$1")
-  # The seat the lead works through (watch.lead) may close what the lead may.
-  [ "$v" = no ] && is_lead_seat && v=ok
+  # The seat the lead works through (watch.lead), and the supervisor watch, may close what the lead may.
+  [ "$v" = no ] && { is_lead_seat || [ "$TOOL" = watch ]; } && v=ok
   case "$v" in
     ok) return 0 ;;
     missing) printf 'agent-bus: %s — no such packet\n' "$1" >&2 ;;
@@ -3154,6 +3154,140 @@ archive_claims() { # addr
 
 worktree_clean() { [ -d "$1" ] && [ -z "$(git -C "$1" status --porcelain 2>/dev/null | head -1)" ]; }
 
+# Final shell-only liveness check (socket + declared wait) for a gone candidate.
+watch_candidate_live() { # candidate-json (with .addrs and .sockets)
+  local sock a wait_until
+  while IFS= read -r sock; do
+    [ -n "$sock" ] && [ -S "$sock" ] && return 0
+  done < <(jq -r '.sockets[]' <<<"$1")
+  while IFS= read -r a; do
+    [ -n "$a" ] || continue
+    wait_until=$(jq -r '.waiting_until // 0' "$BUS/state/$(slugify "$a").json" 2>/dev/null || echo 0)
+    [[ "$wait_until" =~ ^[0-9]+$ ]] && (( wait_until > now )) && return 0
+  done < <(jq -r '.addrs[]' <<<"$1")
+  return 1
+}
+
+watch_handoff_gone() { # id target state lane owner subj has_rev
+  local id="$1" target="$2" st="$3" lane="$4" owner="$5" subj="$6" has_rev="$7"
+  local rev_args=()
+  [ "$has_rev" = 1 ] || rev_args=(--review none)
+  (
+    if [ -n "$lane" ] && [ "$lane" != unfiled ]; then
+      LANE="$lane"; ME=$(jq -c --arg l "$lane" '.lane = $l' <<<"$ME")
+    fi
+    cmd_post --re "$id" --close handed-off --to "$target" --state "$st" --proof none ${rev_args[@]+"${rev_args[@]}"} \
+      --subject "${subj:-reassigned from $owner}" -m "Owner $owner is gone; handed off to $target." >/dev/null 2>&1
+  )
+}
+
+# One idempotent pass over seats gone longer than watch.gone_after (default 1d):
+# open items go to a live PM (or close as "owner gone" if >3d or no live PM);
+# PM roles held by gone seats are released; one summary fyi goes to the lead.
+# Never touches @lead, watch.lead, lead/*, watch/*, exempt/Grok, peers, items
+# older than watch.since, or seats with a live Herdr terminal / session / wait.
+watch_gone_owners() {
+  local gone_after close_after=259200
+  gone_after=$(watch_conf gone_after 86400)
+  local gitems row id owner lane st epoch subj has_rev target
+  local moved_targets='' closed_count=0
+
+  # A. Open work items owned by seats gone > gone_after (one jq pass).
+  gitems=$(lq 'closed($L) as $c | file_map($L) as $fm
+    | $L[] | select(.kind == "msg" and sup and same_repo($me)
+                    and ((.probe // false) | not) and (.alert // null) == null
+                    and (.epoch // 0) >= $since and ($c[.id] | not))
+    | . as $m | . + {lane: item_lane($fm)}
+    | (if .to == "@lead" or .assign == "@lead" then "@lead"
+       elif ((.to // "") | startswith("@")) then
+         ([role_holder, ($lanepms[.to[1:]] // ""), lane_pm_of, $pm] | map(select(. != "")) | first) // ""
+       else .to end) as $o
+    | select($o != "" and $o != "@lead" and $o != $lead
+             and ($o | startswith("lead/") | not) and ($o | startswith("watch/") | not)
+             and ($peerseats | any(.addr == $o or .scope == $o) | not))
+    | [$seats[] | select(.addr == $o or ((((.tool // "") + "/" + (.wt // "")) == $o) and .repo_id == $m.repo_id))] as $os
+    | select(if ($os | length) > 0 then
+               ($os | any([.addr, ((.tool // "") + "/" + (.wt // "")), (.tool // "")] | any(. as $k | $ex | index($k))) | not)
+               and ($os | any(.live or .has_term or ((.session // "local") as $s | (.tool // "") as $t
+                     | $s != "" and $s != "local" and ($seats | any(.session == $s and .tool == $t and (.live or .has_term))))) | not)
+               and (($now - ($os | map(.last_seen) | max)) >= $gone_after)
+             else
+               ([$o, ($o | sub("\\.[^./]+$"; "")), ($o | split("/")[0])] | any(. as $k | $ex | index($k)) | not)
+               and (($now - (.epoch // 0)) >= $gone_after)
+             end)
+    | {id, owner: $o, lane, state, epoch: (.epoch // 0), subject: (.subject // ""),
+       has_rev: (if (.review // "") != "" then 1 else 0 end),
+       addrs: [$os[].addr], sockets: [$os[].socket // empty | select(. != "")]}' \
+    --argjson seats "$seats" --argjson peerseats "$peerseats" --argjson ex "$ex_json" \
+    --arg lead "$lead" --argjson since "$since" --argjson now "$now" --argjson gone_after "$gone_after")
+  while IFS= read -r row; do
+    [ -n "$row" ] || continue
+    owner=$(jq -r .owner <<<"$row")
+    peer_of_seat "$owner" >/dev/null 2>&1 && continue
+    watch_candidate_live "$row" && continue
+    id=$(jq -r .id <<<"$row"); lane=$(jq -r .lane <<<"$row")
+    st=$(jq -r .state <<<"$row"); epoch=$(jq -r .epoch <<<"$row")
+    subj=$(jq -r .subject <<<"$row"); has_rev=$(jq -r .has_rev <<<"$row")
+    local close_note=''
+    if (( now - epoch >= close_after )); then
+      close_note="watch: owner $owner gone"
+    elif target=$(live_pm_for "$lane" "$owner"); then
+      watch_handoff_gone "$id" "$target" "$st" "$lane" "$owner" "$subj" "$has_rev" \
+        && moved_targets="$moved_targets$target"$'\n'
+      continue
+    else
+      close_note="watch: owner $owner gone (no live PM)"
+    fi
+    ( ledger_append_closing "$id" "$(jq -nc --arg msg "$id" --arg by "$ADDR" --arg reason "owner gone" \
+        --arg note "$close_note" --argjson epoch "$now" \
+        '{kind:"resolve",msg:$msg,by:$by,reason:$reason,note:$note,epoch:$epoch}')" ) 2>/dev/null \
+      && closed_count=$((closed_count + 1)) || true
+  done <<<"$gitems"
+
+  # B. PM roles held by local seats gone > gone_after (one jq pass).
+  local pm_holders gone_pms holder released_roles='' r
+  pm_holders=$( { pm_seat; echo; jq -r '.[]' <<<"$lpms"; } | jq -Rsc 'split("\n") | map(select(length > 0)) | unique')
+  gone_pms=$(jq -c --argjson holders "$pm_holders" --argjson peerseats "$peerseats" --argjson ex "$ex_json" \
+    --arg lead "$lead" --argjson now "$now" --argjson gone_after "$gone_after" '
+    . as $seats
+    | $holders[] | . as $h
+    | select($h != $lead and ($h | startswith("lead/") | not) and ($h | startswith("watch/") | not)
+             and ($peerseats | any(.addr == $h or .scope == $h) | not))
+    | [$seats[] | select(.addr == $h)] as $os
+    | select(($os | length) > 0)
+    | select($os | any([.addr, ((.tool // "") + "/" + (.wt // "")), (.tool // "")] | any(. as $k | $ex | index($k))) | not)
+    | select($os | any(.live or .has_term or ((.session // "local") as $s | (.tool // "") as $t
+               | $s != "" and $s != "local" and ($seats | any(.session == $s and .tool == $t and (.live or .has_term))))) | not)
+    | select(($now - ($os | map(.last_seen) | max)) >= $gone_after)
+    | {holder: $h, addrs: [$os[].addr], sockets: [$os[].socket // empty | select(. != "")]}' <<<"$seats")
+  while IFS= read -r row; do
+    [ -n "$row" ] || continue
+    watch_candidate_live "$row" && continue
+    holder=$(jq -r .holder <<<"$row")
+    while IFS= read -r r; do
+      [ -n "$r" ] || continue
+      released_roles="${released_roles:+$released_roles, }$r ($holder)"
+    done < <(release_pm_roles_of "$holder")
+  done <<<"$gone_pms"
+
+  # C. One summary fyi to the lead if this pass changed anything.
+  local parts=() cnt pm summary
+  if [ -n "$moved_targets" ]; then
+    while read -r cnt pm; do
+      [ -n "$pm" ] || continue
+      if (( cnt == 1 )); then parts+=("1 item moved to $pm")
+      else parts+=("$cnt items moved to $pm"); fi
+    done < <(printf '%s' "$moved_targets" | sort | uniq -c)
+  fi
+  (( closed_count > 0 )) && parts+=("$closed_count closed (owner gone)")
+  [ -n "$released_roles" ] && parts+=("roles released: $released_roles")
+  if (( ${#parts[@]} > 0 )); then
+    summary=$(printf '%s, ' "${parts[@]}"); summary=${summary%, }
+    ( cmd_post --to "$lead" --state fyi --subject "watch: $summary" -m "$summary" >/dev/null 2>&1 ) || true
+    printf '  gone-owner cleanup: %s\n' "$summary"
+  fi
+}
+
 # One pass over this repo.
 watch_repo() {
   # Nothing from before the watch was switched on (for this repo) ever enters
@@ -3174,14 +3308,51 @@ watch_repo() {
   WATCH_NO_TYPE="$lead $(watch_conf no_type '' | tr ',' ' ')"
   # Every seat, whatever repo it sits in: a packet posted from one repo is
   # often owned by a seat in another (the lead posts from its own checkout).
+  local peerseats
   seats=$(seat_rows | jq -sc --argjson cut "$((now - SEAT_TTL))" \
-    --argjson codex_cut "$(codex_idle_cut)" "$JQ_SEAT_LIVE"'
+    --argjson codex_cut "$(codex_idle_cut)" --argjson terms "$terms" "$JQ_SEAT_LIVE"'
+    def has_live_term:
+      ({claude: "claude-code", opencode: "opencode", codex: "codex", antigravity: "antigravity", pi: "pi"}[.tool // ""] // "") as $agent
+      | if $agent == "" then false
+        elif .tool == "opencode" then
+          ([$terms | to_entries[] | select(.value.agent == "opencode" and .value.state == "live"
+                                           and (.value.cwd // "") == (.cwd // "-"))] | length) > 0
+        else (.hc_terminal // "") as $t
+          | $t != "" and ($terms[$t].state // "") == "live" and ($terms[$t].agent // "") == $agent
+        end;
     [.[] | select((.tool // "") | IN("lead", "watch") | not)
-     | . + {live: buslive($cut; $codex_cut)}]')
+     | . + {live: buslive($cut; $codex_cut),
+            has_term: has_live_term,
+            last_seen: ([(.epoch // 0), (.last_hook // 0), (.offboarded // 0)] | map(tonumber? // 0) | max)}]')
+  peerseats=$(peer_seat_rows | jq -sc '[.[] | {addr, scope}]')
   # Never stale: Grok bots (no worktree; a phone), the lead and the watch,
   # plus anything in watch.exempt (seat addresses, tool/worktree scopes or
   # tool names).
-  local exempt; exempt="grok $(watch_conf exempt '' | tr ',' ' ')"
+  local exempt ex_json; exempt="grok $(watch_conf exempt '' | tr ',' ' ')"
+  ex_json=$(printf '%s' "$exempt" | jq -Rc 'split(" ") | map(select(length > 0))')
+
+  # Who hears about an item its owner has not picked up: a live lane PM,
+  # then a live repo PM, never the owner itself; else the lead.
+  local lpms; lpms=$(lane_pms)
+  live_pm_for() { # lane owner — the nearest live PM up the lane's parents, then the repo PM
+    local c l cands=''
+    if [ -n "$1" ]; then for l in $(lane_chain "$1"); do cands="$cands $(jq -r --arg l "$l" '.[$l] // ""' <<<"$lpms")"; done; fi
+    for c in $cands "$(pm_seat)"; do
+      [ -n "$c" ] && [ "$c" != "$2" ] && seat_live "$c" && { printf '%s' "$c"; return 0; }
+    done
+    return 1
+  }
+  pm_for() { live_pm_for "$@" || printf '%s' "$lead"; }
+
+  if [ -n "${WATCH_RETIRE_ONLY:-}" ]; then watch_retire "${WATCH_RETIRE_MODE:-dry}"; return 0; fi
+
+  # 0. Gone owners: seats gone longer than watch.gone_after (default 1 day).
+  watch_gone_owners
+  lpms=$(lane_pms)
+  # PMs and the lead seat: never stale, never retired.
+  local pms
+  pms=$( { pm_seat; echo; jq -r '.[]' <<<"$lpms"; echo "$lead"; } | jq -Rsc 'split("\n") | map(select(length > 0))')
+
   local reads; reads=$(for a in $(jq -r '.[].addr' <<<"$seats"); do
       f="$BUS/state/$(slugify "$a").json"; [ ! -f "$f" ] || jq -c --arg a "$a" '{($a): (.read // [])}' "$f" 2>/dev/null || true
     done | jq -sc 'add // {}')
@@ -3218,32 +3389,16 @@ watch_repo() {
                     # An answer its recipient has written back after is read.
                     or ($m.reply and ([$mine[] | ($lastto[.] // {})[$m.from] // 0] | max // 0) > ($m.epoch // 0)))}]' \
     --argjson seats "$seats" --argjson reads "$reads" --argjson now "$now" --argjson maxage "$maxage" \
-    --argjson since "$since" --argjson lastto "$lastto" --argjson peerseats "$(peer_seat_rows | jq -sc '[.[] | {addr, scope}]')")
+    --argjson since "$since" --argjson lastto "$lastto" --argjson peerseats "$peerseats")
   # Work owned by a seat on a linked Mac is that Mac's watch's to chase.
   items=$(jq -c '[.[] | select((.peer_owned // false) | not)]' <<<"$items")
   alerts=$(watch_open_alerts | jq -sc '.')
   local st; st=$(watch_get '.')
 
-  # Who hears about an item its owner has not picked up: a live lane PM,
-  # then a live repo PM, never the owner itself; else the lead.
-  local lpms; lpms=$(lane_pms)
-  pm_for() { # lane owner — the nearest live PM up the lane's parents, then the repo PM
-    local c l cands=''
-    if [ -n "$1" ]; then for l in $(lane_chain "$1"); do cands="$cands $(jq -r --arg l "$l" '.[$l] // ""' <<<"$lpms")"; done; fi
-    for c in $cands "$(pm_seat)"; do
-      [ -n "$c" ] && [ "$c" != "$2" ] && seat_live "$c" && { printf '%s' "$c"; return 0; }
-    done
-    printf '%s' "$lead"
-  }
   # What the lead should hear about from this repo, gathered this pass and
   # sent as one rolling packet across every repo (watch_lead_digest).
   local leadlines=''
   lead_line() { leadlines="$leadlines$1"$'\n'; }
-
-  # PMs and the lead seat: never stale, never retired.
-  local pms
-  pms=$( { pm_seat; echo; jq -r '.[]' <<<"$lpms"; echo "$lead"; } | jq -Rsc 'split("\n") | map(select(length > 0))')
-  if [ -n "${WATCH_RETIRE_ONLY:-}" ]; then watch_retire "${WATCH_RETIRE_MODE:-dry}"; return 0; fi
 
   # 1. The wake ladder.
   local acts; acts=$(jq -c --argjson st "$st" --argjson now "$now" --argjson w "$W" '
@@ -3315,8 +3470,7 @@ watch_repo() {
   # holding a PM role (idle between items is its job), and the lead's seat.
   # Only this repo's seats are judged here; each repo's pass judges its own.
   holders=$(jq -c --argjson items "$items" --argjson claims "$claims" --arg rid "$REPO_ID" \
-    --argjson lastto "$lastto" --argjson pms "$pms" \
-    --argjson ex "$(printf '%s' "$exempt" | jq -Rc 'split(" ") | map(select(length > 0))')" '
+    --argjson lastto "$lastto" --argjson pms "$pms" --argjson ex "$ex_json" '
     .[] | . as $s | ((.tool // "") + "/" + (.wt // "")) as $sc
     | select(.repo_id == $rid)
     | select([$s.addr, $sc, ($s.tool // "")] | any(. as $k | $ex | index($k)) | not)
@@ -3761,8 +3915,8 @@ cmd_watch() {
     --uninstall) watch_uninstall; return ;;
     --status)
       printf 'supervise: %s (policy supervise=on|off; flip it in %s)\n' "$(policy_get supervise)" "$BUS/config.json"
-      printf 'wake after %ss, stale after %ss, items older than %ss left to triage, lead alerts to %s\n' \
-        "$(watch_conf wake_after 600)" "$(watch_conf stale_after 1200)" "$(watch_conf max_age 86400)" "$(watch_conf lead @lead)"
+      printf 'wake after %ss, stale after %ss, gone after %ss, items older than %ss left to triage, lead alerts to %s\n' \
+        "$(watch_conf wake_after 600)" "$(watch_conf stale_after 1200)" "$(watch_conf gone_after 86400)" "$(watch_conf max_age 86400)" "$(watch_conf lead @lead)"
       [ -f "$HOME/Library/LaunchAgents/$WATCH_LABEL.plist" ] && printf 'launchd: installed (%s)\n' "$WATCH_LABEL" || printf 'launchd: not installed (agent-bus watch --install)\n'
       watch_get '{tracked: ((.items // {}) | length), stale: ((.seats // {}) | keys), dark_lanes: ((.dark // {}) | keys)}'
       return ;;
@@ -4241,16 +4395,21 @@ cmd_lane() {
   esac
 }
 
+# Release every PM role held by $1 in this repo, printing each released role
+# label (pm, @<lane>) one per line.
+release_pm_roles_of() {
+  local target="$1" l
+  if [ "$(pm_seat)" = "$target" ]; then rm -f "$(pm_file)"; printf 'pm\n'; fi
+  for l in $(lane_pms | jq -r --arg me "$target" 'to_entries[] | select(.value == $me) | .key'); do
+    rm -f "$(lane_pm_file "$l")"; printf '@%s\n' "$l"
+  done
+}
+
 # Everything a seat lets go of when it stops: the PM role and its claims. Open
 # items it owns are listed, not closed — where the work goes is a judgement.
 cmd_offboard() {
-  local roles=0 claims open
-  if [ "$(pm_seat)" = "$ADDR" ]; then rm -f "$(pm_file)"; roles=1; fi
-  local l
-  for l in $(lane_pms | jq -r --arg me "$ADDR" 'to_entries[] | select(.value == $me) | .key'); do
-    rm -f "$(lane_pm_file "$l")"; roles=$((roles + 1))
-  done
-  local rn
+  local roles=0 claims open rn
+  roles=$(release_pm_roles_of "$ADDR" | grep -c . || true)
   for rn in $(role_map | jq -r --arg me "$ADDR" 'to_entries[] | select(.value == $me) | .key'); do
     rm -f "$(role_file "$rn")"; roles=$((roles + 1))
   done

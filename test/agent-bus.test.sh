@@ -1223,7 +1223,7 @@ assert_has "gc keeps old re-filings" '"lane":"salt-3001"' "$(cat "$BUS_HOME/ledg
 
 # Concurrent appends: 10 parallel posts must all land in the ledger.
 # Use a unique subject prefix that no other test produces.
-for _i in $(seq 1 10); do a post --to "$B" -m "# locktest_conc$_i" >/dev/null & done
+for _i in a b c d e f g h i j; do a post --to "$B" -m "# locktest_conc_$_i" >/dev/null & done
 wait || true
 # -c ensures compact (single-line) JSON output so wc -l counts rows correctly.
 conc_n=$(jq -rcR 'fromjson? // empty | select(.kind=="msg" and (.subject | startswith("locktest_conc")))' \
@@ -1260,7 +1260,7 @@ fi
 b read >/dev/null
 
 # Many writers and gc at once: no post is lost.
-for _i in $(seq 1 12); do a post --to "$B" -m "# stress_$_i" >/dev/null 2>&1 & done
+for _i in a b c d e f g h i j k l; do a post --to "$B" -m "# stress_$_i" >/dev/null 2>&1 & done
 for _g in 1 2 3; do "$BIN" gc >/dev/null 2>&1 & done
 wait
 assert_eq "twelve concurrent posts and three gc runs lose nothing" 12 \
@@ -1286,8 +1286,8 @@ for _i in $(seq 1 50); do
   printf '{"kind":"msg","id":"20200301T%06dZ-%08x","epoch":1,"from":"x","to":"@all","state":"fyi","subject":"gcold%d"}\n' \
     "$_i" "$_i" "$_i" >> "$BUS_HOME/ledger.jsonl"
 done
-( a post --to "$B" -m "# locktest_race1" >/dev/null
-  a post --to "$B" -m "# locktest_race2" >/dev/null ) &
+( a post --to "$B" -m "# locktest_race_a" >/dev/null
+  a post --to "$B" -m "# locktest_race_b" >/dev/null ) &
 _POSTER=$!
 "$BIN" gc >/dev/null
 wait $_POSTER
@@ -1654,6 +1654,81 @@ done
 assert_eq "F24: concurrent claims produce no errors, 1 winner, 7 conflicts" "0 1 7" "$c_err $c_won $c_con"
 
 rm -rf "$CF"
+
+# --- alert dedupe: one alert updated in place ---
+DD=$(mktemp -d)
+dd_bus() { AGENT_BUS_HOME="$DD/bus" AGENT_BUS_NO_PUSH=1 AGENT_BUS_SESSION="$1" AGENT_BUS_TOOL=claude AGENT_BUS_WT="$2" "$BIN" "${@:3}"; }
+DD_LEAD=$(dd_bus lead wlead whoami | awk '/^seat/{print $2}')
+DD_OTHER=$(dd_bus other wother whoami | awk '/^seat/{print $2}')
+
+# 1. Second matching post updates in place: one open item, latest body, time moved to now, unread again
+out1=$(dd_bus mon wmon post --to "$DD_LEAD" --state blocked -s "tX is low (Work at 93%)" -m "Work is at 93%, Personal at 40%.")
+id1=$(idof <<<"$out1")
+# Backdate the first item so we can verify its time moves to now on update
+old_dd=$(( $(date -u +%s) - 3600 ))
+jq -c --arg id "$id1" --argjson e "$old_dd" 'if .kind == "msg" and .id == $id then .epoch = $e else . end' \
+  "$DD/bus/ledger.jsonl" >"$DD/bus/ledger.tmp" && mv "$DD/bus/ledger.tmp" "$DD/bus/ledger.jsonl"
+# Recipient reads the first post
+r1=$(dd_bus lead wlead read)
+assert_has "dedupe: recipient reads initial alert" "Work is at 93%" "$r1"
+assert_has "dedupe: nothing unread after reading" "nothing unread" "$(dd_bus lead wlead read)"
+# Same seat posts matching normalized subject (different digits)
+out2=$(dd_bus mon wmon post --to "$DD_LEAD" --state blocked -s "tX is low (Work at 97%)" -m "Work is at 97%, Personal at 42%.")
+assert_has "dedupe: matching post prints updated <id>" "updated $id1" "$out2"
+assert_lacks "dedupe: matching post does not print posted" "posted " "$out2"
+triage_dd=$(dd_bus lead wlead triage)
+assert_eq "dedupe: only one open item in triage" "1" "$(grep -c 'tX is low' <<<"$triage_dd")"
+assert_has "dedupe: triage shows updated subject" "Work at 97%" "$triage_dd"
+assert_eq "dedupe: total open items in snapshot is 1" "1" "$(dd_bus lead wlead snapshot | jq '.open | length')"
+ep_after=$(dd_bus lead wlead snapshot | jq -r --arg id "$id1" '.open[] | select(.id == $id) | .epoch')
+[ "${ep_after:-0}" -gt "$old_dd" ] && ok "dedupe: updated item's time moves to now" || bad "dedupe: updated item's time moves to now" "epoch=$ep_after old=$old_dd"
+r2=$(dd_bus lead wlead read)
+assert_has "dedupe: recipient sees updated item as unread again" "$id1" "$r2"
+assert_has "dedupe: recipient sees latest body" "Work is at 97%" "$r2"
+assert_lacks "dedupe: old body is replaced" "Work is at 93%" "$r2"
+assert_has "dedupe: show displays latest body" "Work is at 97%" "$(dd_bus lead wlead show "$id1")"
+# Same for fyi
+fyi_id=$(dd_bus mon wmon post --to "$DD_LEAD" --state fyi -s "every claude account is at 95%" -m "95% across all" | idof)
+dd_bus lead wlead read >/dev/null
+fyi_out2=$(dd_bus mon wmon post --to "$DD_LEAD" --state fyi -s "every claude account is at 99%" -m "99% across all")
+assert_has "dedupe: matching fyi updates in place" "updated $fyi_id" "$fyi_out2"
+assert_has "dedupe: updated fyi is unread again with latest body" "99% across all" "$(dd_bus lead wlead read)"
+
+# 2. Different recipient or different subject still posts a new item
+out_diff_to=$(dd_bus mon wmon post --to "$DD_OTHER" --state blocked -s "tX is low (Work at 98%)" -m "for other recipient")
+id_diff_to=$(idof <<<"$out_diff_to")
+assert_has "dedupe: different recipient posts a new item" "posted " "$out_diff_to"
+[ -n "$id_diff_to" ] && [ "$id_diff_to" != "$id1" ] && ok "dedupe: different recipient gets new id" || bad "dedupe: different recipient gets new id" "$id_diff_to"
+out_diff_subj=$(dd_bus mon wmon post --to "$DD_LEAD" --state blocked -s "disk space low on runner" -m "disk at 95%")
+id_diff_subj=$(idof <<<"$out_diff_subj")
+assert_has "dedupe: different subject posts a new item" "posted " "$out_diff_subj"
+[ -n "$id_diff_subj" ] && [ "$id_diff_subj" != "$id1" ] && ok "dedupe: different subject gets new id" || bad "dedupe: different subject gets new id" "$id_diff_subj"
+
+# 3. Closed match posts a new item
+dd_bus lead wlead resolve "$id1" --reason done >/dev/null
+out_after_close=$(dd_bus mon wmon post --to "$DD_LEAD" --state blocked -s "tX is low (Work at 91%)" -m "back again after close")
+id_after_close=$(idof <<<"$out_after_close")
+assert_has "dedupe: closed match posts a new item" "posted " "$out_after_close"
+[ -n "$id_after_close" ] && [ "$id_after_close" != "$id1" ] && ok "dedupe: closed match gets new id" || bad "dedupe: closed match gets new id" "$id_after_close"
+
+# 4. --new opts out and posts a new item even when an open match exists
+out_new=$(dd_bus mon wmon post --new --to "$DD_LEAD" --state blocked -s "tX is low (Work at 92%)" -m "explicit new alert")
+id_new=$(idof <<<"$out_new")
+assert_has "dedupe: --new posts a new item" "posted " "$out_new"
+[ -n "$id_new" ] && [ "$id_new" != "$id_after_close" ] && ok "dedupe: --new gets distinct id" || bad "dedupe: --new gets distinct id" "$id_new"
+
+# 5. Real work items (handoff) never dedupe: Review PR #1 and Review PR #2 stay two open items with their own bodies
+ho1_out=$(dd_bus mon wmon post --to "$DD_LEAD" --state handoff -s "Review PR #1" -m "Body for PR 1")
+ho1_id=$(idof <<<"$ho1_out")
+ho2_out=$(dd_bus mon wmon post --to "$DD_LEAD" --state handoff -s "Review PR #2" -m "Body for PR 2")
+ho2_id=$(idof <<<"$ho2_out")
+assert_has "dedupe: second handoff posts a new item" "posted " "$ho2_out"
+[ -n "$ho1_id" ] && [ -n "$ho2_id" ] && [ "$ho1_id" != "$ho2_id" ] && ok "dedupe: two handoffs get distinct ids" || bad "dedupe: two handoffs get distinct ids" "$ho1_id vs $ho2_id"
+assert_has "dedupe: first handoff keeps its own body" "Body for PR 1" "$(dd_bus lead wlead show "$ho1_id")"
+assert_has "dedupe: second handoff keeps its own body" "Body for PR 2" "$(dd_bus lead wlead show "$ho2_id")"
+assert_eq "dedupe: both handoffs remain open in snapshot" "2" "$(dd_bus lead wlead snapshot | jq --arg a "$ho1_id" --arg b "$ho2_id" '[.open[] | select(.id == $a or .id == $b)] | length')"
+
+rm -rf "$DD"
 
 printf '\n%d passed, %d failed\n' "$pass" "$fail"
 ((fail == 0))
